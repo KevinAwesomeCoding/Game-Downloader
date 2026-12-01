@@ -1673,9 +1673,6 @@ private struct GameCard: View {
                     Text(game.description ?? "No description provided.")
                         .font(.system(size: 12.5)).foregroundStyle(Color(red: 0.68, green: 0.71, blue: 0.78))
                         .lineLimit(2).multilineTextAlignment(.leading).frame(height: 34, alignment: .topLeading)
-                    if let tier = game.macCompatibility?.tier {
-                        CompatBadge(tier: tier, confidence: game.macCompatibility?.confidence)
-                    }
                     HStack(spacing: 6) {
                         if let version = game.version, !version.isEmpty { Text("v\(version)") }
                         if let size = game.size, !size.isEmpty { Text("• \(size)") }
@@ -1752,31 +1749,6 @@ private struct GameCard: View {
                 .font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.58))
                 .lineLimit(1).padding(.horizontal, 12)
         }
-    }
-}
-
-private struct CompatBadge: View {
-    let tier: String
-    let confidence: String?
-
-    private var tint: Color {
-        switch tier {
-        case "Native", "Runs great": .green
-        case "Runs with a recipe": .yellow
-        case "Partial": .orange
-        case "Not yet": .red
-        default: .gray
-        }
-    }
-
-    var body: some View {
-        Text("●  \(tier)\(confidence == "Low" ? " · estimated" : "")")
-            .font(.system(size: 10, weight: .bold))
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 5))
-            .lineLimit(1)
-            .help("See the game details for the evidence and limits behind this Mac compatibility status.")
     }
 }
 
@@ -1915,18 +1887,6 @@ private struct GameDetailsSheet: View {
                     Text("More Players version: \(version)").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if let compatibility = selectedEdition?.macCompatibility {
-                GroupBox("Mac compatibility notes") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(compatibility.tier ?? "Not yet assessed").font(.headline)
-                        if let reason = compatibility.reasoning { Text(reason).foregroundStyle(.secondary) }
-                        HStack {
-                            if let risk = compatibility.riskLevel { Text("Risk: \(risk)") }
-                            if let confidence = compatibility.confidence { Text("Confidence: \(confidence)") }
-                        }.font(.caption).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
             if let requirements = game.requirements, !requirements.isEmpty {
                 RequirementsGroup(
                     title: "Windows build minimums",
@@ -1936,8 +1896,8 @@ private struct GameDetailsSheet: View {
             }
             if let requirements = game.macRequirements, !requirements.isEmpty {
                 RequirementsGroup(
-                    title: "Native macOS minimums",
-                    note: "Steam lists a separate macOS build for this game. These requirements apply to that native version.",
+                    title: "macOS minimum requirements",
+                    note: "Steam lists separate macOS requirements for this game. These requirements apply to that macOS version.",
                     requirements: requirements
                 )
             }
@@ -1947,7 +1907,7 @@ private struct GameDetailsSheet: View {
                 if !useMorePlayers, let version = game.version { Text("v\(version)") }
             }.font(.callout).foregroundStyle(.secondary)
             Spacer()
-            Text("\(selectedEdition?.isSteamEntry == true ? "This entry opens Windows Steam in the selected Highball bottle. Its repair-only flow is not implemented yet." : model.hasRecordedHighballRecipe(for: selectedEdition?.id ?? "") ? "Downloads the game to the selected folder, then adds its verified executable, title, cover, and saved settings to the selected Highball bottle. Missing Steam or Visual C++ components can be set up first. The game does not launch automatically." : "Downloads the game to the selected folder, detects a likely game executable, and adds it to the selected Highball bottle with default settings plus any detected DLL-loading overrides. If detection is uncertain, choose the .exe yourself; you can change it later.")")
+            Text("\(selectedEdition?.isSteamEntry == true ? "This entry opens Windows Steam in the selected Highball bottle. Its repair-only flow is not implemented yet." : model.hasRecordedHighballRecipe(for: selectedEdition?.id ?? "") ? "Downloads the game to the selected folder, then adds its executable, title, cover, and settings to the selected Highball bottle. Missing Steam or Visual C++ components can be set up first. The game does not launch automatically." : "Downloads the game to the selected folder, detects a likely game executable, and adds it to the selected Highball bottle with default settings plus any detected DLL-loading overrides. If detection is uncertain, choose the .exe yourself; you can change it later.")")
                 .font(.footnote).foregroundStyle(.secondary)
             Text(model.installFolder).font(.caption.monospaced()).lineLimit(2).foregroundStyle(.secondary)
             HStack {
