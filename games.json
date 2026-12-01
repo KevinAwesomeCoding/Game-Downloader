@@ -3555,5 +3555,155 @@
       "confidence": "Low"
     },
     "cardColor": "#A92B27"
+  },
+  {
+    "id": "pc-store-together",
+    "steamAppId": "4990940",
+    "name": "PC Store Together",
+    "source": "https://online-fix.me/games/sandbox/18314-pc-store-together-po-seti.html",
+    "description": "Run your own PC shop with friends! Build and repair computers, diagnose faulty parts, stock shelves, set prices, sell hardware and custom PCs, serve customers, manage orders, upgrade your store, unlock new components and grow your business together.",
+    "version": "1.2.2",
+    "size": "2 GB available space",
+    "players": "Single-player, Multi-player, Co-op, Online Co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4990940/ed4ad9ac6b819d4ea1a94ea3cbfdc919713ab0da/header.jpg?t=1796060965",
+    "zipUrl": "https://gofile.io/d/Q9X5UDcf",
+    "zipBackupUrl": "https://filekeeper.net/mcjkyzaua7tl/PC.Store.Together.v1.2.2-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/naKrKhQ3",
+    "fixBackupUrl": "https://filekeeper.net/85azsno80kbf/PCStoreTogether_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "Windows 10 (64-bit)",
+      "cpu": "Intel Core i5 @ 2.5 GHz or equivalent",
+      "ram": "8 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 1060 or AMD Radeon RX 6600 XT",
+      "directx": "Version 11",
+      "storage": "2 GB available space"
+    },
+    "requirementsPlatform": "Windows",
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "This Windows archive and multiplayer have not been tested on Mac.",
+      "confidence": "Low"
+    }
+  },
+  {
+    "id": "no-asteroids",
+    "steamAppId": "5527800",
+    "name": "No Asteroids",
+    "source": "https://online-fix.me/games/simulator/18313-no-asteroids-po-seti.html",
+    "description": "An asteroid will hit Earth in 90 days. The government held a tender, and one miner came with his own pickaxe. He asked for no money and said the asteroid would pay for itself. Dig 5,000,000 m³ in first person, solo or in online co-op for up to 8. Sell the ore and buy ship guns that fire as you dig.",
+    "version": "1.0.11",
+    "size": "1 GB available space",
+    "players": "Single-player, Multi-player, Co-op, Online Co-op, Cross-Platform Multiplayer",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5527800/d62c870790fcce767edd856ce3e7e6df2a9b1395/header.jpg?t=1796064209",
+    "zipUrl": "https://gofile.io/d/S1WVOUdV",
+    "zipBackupUrl": "https://filekeeper.net/qmtesefm0erf/No.Asteroids.v1.0.11-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/sRO0sF3T",
+    "fixBackupUrl": "https://filekeeper.net/ys39msw0wt1i/NoAsteroids_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "Windows 10 64-bit",
+      "cpu": "4 cores, Intel Core i5-7400 / AMD Ryzen 3 1200",
+      "ram": "8 GB RAM",
+      "gpu": "DirectX 11 GPU with 2 GB VRAM: GeForce GTX 1050 / Radeon RX 560 / Intel Iris Xe",
+      "directx": "Version 11",
+      "storage": "1 GB available space",
+      "additionalNotes": "Mouse and keyboard or a controller. Online co-op needs an internet connection."
+    },
+    "requirementsPlatform": "Windows",
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "This Windows archive and multiplayer have not been tested on Mac.",
+      "confidence": "Low"
+    }
+  },
+  {
+    "id": "grand-theft-timeline",
+    "steamAppId": "4928450",
+    "name": "Grand Theft Timeline",
+    "source": "https://online-fix.me/games/adventures/18309-grand-theft-timeline-po-seti.html",
+    "description": "1-4+ players time-travel kidnapping-collection dungeon-crawling heist with physics, guns, bosses, arena, homebase, skins, and stocks! Kidnap people across 200+ worlds of history & fiction, haul them home in cages and farm paradox in your garage. 25+ theme packs, 2,000+ NPCs and Workshop mods!",
+    "version": "26112026",
+    "size": "5 GB available space",
+    "players": "Single-player, Multi-player, Co-op, Online Co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4928450/9856eb60fb023ea4c10ed38270e8fbd0159522ed/header.jpg?t=1795111188",
+    "zipUrl": "https://gofile.io/d/IA1lMn3t",
+    "zipBackupUrl": "https://filekeeper.net/20kldn049zvy/Grand.Theft.Timeline.Build.26112026-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/eMddffZt",
+    "fixBackupUrl": "https://filekeeper.net/v0xv7vzxx6os/GrandTheftTimeline_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "Windows 10+",
+      "cpu": "Intel Core i5-7400 @ 3.3 GHz or AMD Ryzen 3 3300X",
+      "ram": "8 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 1050-TI or AMD Radeon RX 5500 XT",
+      "storage": "5 GB available space"
+    },
+    "requirementsPlatform": "Windows",
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "This Windows archive and multiplayer have not been tested on Mac.",
+      "confidence": "Low"
+    }
+  },
+  {
+    "id": "just-volleyball",
+    "steamAppId": "5037200",
+    "name": "just volleyball",
+    "source": "https://online-fix.me/games/simulator/18312-just-volleyball-po-seti.html",
+    "description": "just volleyball is an online and offline volleyball game with unique yet intuitive controls and deep player expression. take on others in anything from 1v1s & 2v2s to full team-based 6v6 matches. there's no right way to play, it's just volleyball!",
+    "version": "1.0.4.3",
+    "size": "500 MB available space",
+    "players": "Single-player, Multi-player, PvP, Online PvP, LAN PvP, Shared/Split Screen PvP, Co-op, Online Co-op, LAN Co-op, Shared/Split Screen Co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5037200/cd1b5a290d15e7379b31dcacc12f1e5b25d37577/header.jpg?t=1794852941",
+    "zipUrl": "https://gofile.io/d/qfdbfM8m",
+    "zipBackupUrl": "https://filekeeper.net/vl2fbybh26sa/just.volleyball.v1.0.4.3-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/TAH9untt",
+    "fixBackupUrl": "https://filekeeper.net/hnzxmd7h3n1e/justvolleyball_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "Windows 10 64-bit",
+      "cpu": "Intel Core i5-7600 or equivalent",
+      "ram": "8 GB RAM",
+      "gpu": "Intel HD Graphics 630 or equivalent (OpenGL 3.3)",
+      "storage": "500 MB available space",
+      "additionalNotes": "In the case of issues on certain hardware, try the launch options provided. Total storage use increases with saved replay files."
+    },
+    "requirementsPlatform": "Windows",
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "This Windows archive and multiplayer have not been tested on Mac.",
+      "confidence": "Low"
+    }
+  },
+  {
+    "id": "stream-train",
+    "steamAppId": "4071650",
+    "name": "Stream Train",
+    "source": "https://online-fix.me/games/adventures/18307-stream-train-po-seti.html",
+    "description": "An online co-op horror game where up to 6 players livestream their trip down an abandoned rail road. Keep your audience entertained by filming creatures, doing dangerous stunts, and pranking your friends. Use chatter donations to buy fuel and gear. Can you make it through the Uncanny Valley alive?",
+    "version": "1.0.6c",
+    "size": "2 GB available space",
+    "players": "Single-player, Multi-player, Co-op, Online Co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4071650/512c370a44998c759933c3f22be977cd26f336b5/header.jpg?t=1795626668",
+    "zipUrl": "https://gofile.io/d/CWBxNE2k",
+    "zipBackupUrl": "https://filekeeper.net/kgj721oc9b6f/Stream.Train.v1.0.6c-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/UUMgassk",
+    "fixBackupUrl": "https://filekeeper.net/yrwzors4pud5/StreamTrain_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "Windows 10 or later",
+      "cpu": "Intel Core i5 @ 2.5 GHz or equivalent",
+      "ram": "4 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 1060 or equivalent",
+      "directx": "Version 11",
+      "storage": "2 GB available space"
+    },
+    "requirementsPlatform": "Windows",
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "This Windows archive and multiplayer have not been tested on Mac.",
+      "confidence": "Low"
+    }
   }
 ]
