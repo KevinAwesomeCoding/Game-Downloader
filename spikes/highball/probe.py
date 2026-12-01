@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import re
 import subprocess
 import sys
 import tempfile
@@ -53,7 +52,7 @@ def detect_app(candidates: list[Path] | None = None) -> dict:
                 raise ValueError("bundle identifier is not Highball")
             version = info.get("CFBundleShortVersionString")
             executable = info.get("CFBundleExecutable")
-            if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            if not isinstance(version, str) or not version.strip():
                 raise ValueError("missing or invalid app version")
             if not isinstance(executable, str) or Path(executable).name != executable:
                 raise ValueError("missing or invalid bundle executable")
@@ -124,8 +123,6 @@ def probe(apps: list[Path] | None = None, helper: Path | None = None,
             return stop("unreviewed_build", "Highball release has not been reviewed for this installer.")
         if any(metadata.get(key) != value for key, value in expected.items()):
             return stop("unreviewed_build", "Build metadata does not match the reviewed upstream release.")
-        if app["version"] != metadata["highball_version"]:
-            return stop("version_mismatch", "App and helper build versions differ; no helper was executed.")
         digest = _sha256(helper)
         if metadata.get("binary_sha256") != digest:
             return stop("hash_mismatch", "Helper bytes do not match the build manifest.")

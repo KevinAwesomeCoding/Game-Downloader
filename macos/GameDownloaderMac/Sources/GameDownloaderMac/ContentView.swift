@@ -22,28 +22,24 @@ final class AppModel: ObservableObject {
     }
     @Published var catalogURL: String = {
         let current = UserDefaults.standard.string(forKey: "catalogURL")
+        let defaultURL = "https://api.github.com/repos/KevinAwesomeCoding/Game-Downloader/contents/games.json?ref=main"
         let previous = [
+            "https://raw.githubusercontent.com/KevinAwesomeCoding/Game-Downloader/main/games.json",
             "https://gitlab.com/kevinanil-projects/Game-Downloader/-/raw/main/games.json",
             "https://gitlab.com/api/v4/projects/88321703/releases/permalink/latest/downloads/games.json",
             "https://gitlab.com/kevinanil-projects/Game-Downloader/-/releases/permalink/latest/downloads/games.json",
         ]
-        if current == nil || previous.contains(current!) {
-            return "https://raw.githubusercontent.com/KevinAwesomeCoding/Game-Downloader/main/games.json"
+        if current == nil || previous.contains(current ?? "") {
+            UserDefaults.standard.set(defaultURL, forKey: "catalogURL")
+            UserDefaults.standard.removeObject(forKey: "catalogETag")
+            return defaultURL
         }
-        return current!
+        return current ?? defaultURL
     }() {
         didSet {
             UserDefaults.standard.set(catalogURL, forKey: "catalogURL")
             if oldValue != catalogURL {
                 UserDefaults.standard.removeObject(forKey: "catalogETag")
-            }
-        }
-    }
-    @Published var autoUpdateCatalog = (UserDefaults.standard.object(forKey: "autoUpdateCatalog") as? Bool) ?? true {
-        didSet {
-            UserDefaults.standard.set(autoUpdateCatalog, forKey: "autoUpdateCatalog")
-            if autoUpdateCatalog && catalogSource == "url" {
-                Task { await refreshCatalog() }
             }
         }
     }
@@ -89,7 +85,7 @@ final class AppModel: ObservableObject {
     var highballAppDetected: Bool {
         let app = URL(fileURLWithPath: "/Applications/Highball.app", isDirectory: true)
         guard let installed = Bundle(url: app)?.infoDictionary?["CFBundleShortVersionString"] as? String else { return false }
-        return HighballReadiness.reviewedReleases[installed] != nil
+        return !installed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var highballSetupComplete: Bool {
@@ -120,9 +116,6 @@ final class AppModel: ObservableObject {
         updateMessage = AppUpdater.consumeStatus()
         updateAlertMessage = updateMessage
         loadCatalog()
-        if catalogSource == "url" && autoUpdateCatalog {
-            Task { await refreshCatalog() }
-        }
         restoreQueue()
         restoreGameFolderAccess()
     }
@@ -369,8 +362,9 @@ final class AppModel: ObservableObject {
             }
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                      timeoutInterval: 20)
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("application/vnd.github.raw+json", forHTTPHeaderField: "Accept")
             request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            request.setValue("GameInstallerMac/1.0", forHTTPHeaderField: "User-Agent")
             if let etag = UserDefaults.standard.string(forKey: "catalogETag") {
                 request.setValue(etag, forHTTPHeaderField: "If-None-Match")
             }
@@ -382,9 +376,7 @@ final class AppModel: ObservableObject {
                 return
             }
             guard (200..<300).contains(response.statusCode) else {
-                let httpResponse = response as? HTTPURLResponse
-                let code = httpResponse?.statusCode.description ?? "unknown"
-                throw CatalogRefreshError.httpStatus(code)
+                throw CatalogRefreshError.httpStatus(response.statusCode.description)
             }
             let refreshed = try Self.decodeCatalog(data)
             try data.write(to: managedCatalogURL(), options: .atomic)
@@ -406,11 +398,6 @@ final class AppModel: ObservableObject {
                 catalogError = "Could not refresh the selected catalog. Your current game list was kept. \(error.localizedDescription)"
             }
         }
-    }
-
-    func refreshCatalogAutomatically() async {
-        guard autoUpdateCatalog, catalogSource == "url" else { return }
-        await refreshCatalog()
     }
 
     func chooseLocalCatalog() {
@@ -769,13 +756,6 @@ struct ContentView: View {
                 await model.checkForAppUpdate()
             }
         }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { return }
-                await model.refreshCatalogAutomatically()
-            }
-        }
         .onChange(of: model.shouldQuitForUpdate) { _, shouldQuit in
             guard shouldQuit else { return }
             showingUpdateDetails = false
@@ -950,10 +930,10 @@ struct ContentView: View {
             Label("Set up Highball to continue", systemImage: "wineglass")
                 .font(.system(size: 26, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
-            Text("Game Installer needs Highball and its matching helper before it can download or install games. This one-time setup makes sure Windows games have an environment to install into.")
+            Text("Game Installer needs Highball and its verified helper before it can download or install games. This one-time setup makes sure Windows games have an environment to install into.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
-            setupStep(number: "1", title: "Install and open Highball", detail: "Install a supported Highball version, open it, and finish creating a Windows environment.") {
+            setupStep(number: "1", title: "Install and open Highball", detail: "Install Highball, open it, and finish creating a Windows environment.") {
                 if let url = URL(string: "https://gethighball.com/docs/install/") {
                     NSWorkspace.shared.open(url)
                 }
@@ -961,7 +941,7 @@ struct ContentView: View {
                 Label("Get Highball", systemImage: "arrow.up.right.square")
             }
 
-            setupStep(number: "2", title: "Install the Game Installer helper", detail: "The matching helper is included with this app. Install it once after Highball is installed.") {
+            setupStep(number: "2", title: "Install the Game Installer helper", detail: "The verified helper is included with this app. Install it once after Highball is installed.") {
                 if model.helperNeedsSetup {
                     Task { await model.installHighballHelper() }
                 }
@@ -1127,7 +1107,7 @@ struct ContentView: View {
     private var downloadsPage: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Downloads").font(.largeTitle.bold())
-            Text("One install runs at a time. Pause, cancel, and retry preserve download data. Archive extraction restarts safely from staging.")
+            Text("One install runs at a time. Pause, cancel, and retry preserve download data. Extraction progress is logged in each job’s cache and resumes from the last completed archive.")
                 .font(.callout).foregroundStyle(.secondary)
             if model.jobs.isEmpty {
                 ContentUnavailableView("No downloads yet", systemImage: "arrow.down.circle",
@@ -1147,7 +1127,9 @@ struct ContentView: View {
                                 if job.isActive {
                                     if job.total > 0 {
                                         ProgressView(value: min(Double(job.done), Double(job.total)), total: Double(job.total))
-                                        Text(job.status == "downloading" ? "\(ByteCountFormatter.string(fromByteCount: job.done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: job.total, countStyle: .file))" : "\(job.done) of \(job.total) files")
+                                        Text(["downloading", "extracting", "repairing"].contains(job.status)
+                                             ? "\(ByteCountFormatter.string(fromByteCount: job.done, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: job.total, countStyle: .file))"
+                                             : "\(job.done) of \(job.total) files")
                                             .font(.caption).foregroundStyle(.secondary)
                                         if job.status == "downloading", let estimate = model.downloadEstimates[job.id] {
                                             Text(estimate).font(.caption.weight(.medium)).foregroundStyle(.teal)
@@ -1157,6 +1139,12 @@ struct ContentView: View {
                                             ProgressView(value: min(Double(setDone), Double(setTotal)), total: Double(setTotal))
                                             Text("Archive set: \(ByteCountFormatter.string(fromByteCount: setDone, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: setTotal, countStyle: .file))")
                                                 .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        if ["extracting", "repairing"].contains(job.status),
+                                           let logPath = job.extractionLogPath {
+                                            Text("Resume log: \(logPath)")
+                                                .font(.caption.monospaced()).foregroundStyle(.secondary)
+                                                .textSelection(.enabled)
                                         }
                                     } else { ProgressView().progressViewStyle(.linear) }
                                 }
@@ -1319,8 +1307,6 @@ struct ContentView: View {
                             TextField("HTTPS link or Pastebin URL", text: $model.catalogURL)
                                 .textFieldStyle(.roundedBorder)
                             Button("Save link and refresh") { model.saveCatalogLink() }
-                            Toggle("Automatically update from this link when Game Installer opens",
-                                   isOn: $model.autoUpdateCatalog)
                             Text("Pastebin links are converted to their raw view. Other links must point directly to a games.json file and use HTTPS.")
                                 .font(.caption).foregroundStyle(.secondary)
                         } else if model.catalogSource == "local" {

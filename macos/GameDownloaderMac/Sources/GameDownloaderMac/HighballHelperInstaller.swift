@@ -26,7 +26,8 @@ enum HighballHelperInstaller {
     static func install() throws -> String {
         let appURL = URL(fileURLWithPath: "/Applications/Highball.app", isDirectory: true)
         guard let app = Bundle(url: appURL),
-              app.infoDictionary?["CFBundleShortVersionString"] as? String == version else {
+              let appVersion = app.infoDictionary?["CFBundleShortVersionString"] as? String,
+              !appVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw HelperInstallError.highballVersion
         }
 
@@ -70,7 +71,7 @@ enum HighballHelperInstaller {
                installed.binarySHA256 == expectedHash,
                managedFiles.allSatisfy({ FileManager.default.fileExists(atPath: destination.appending(path: $0).path) }),
                (try? sha256(of: existing)) == expectedHash {
-                return "Highball helper is already installed and matches this app."
+                return "Verified Highball helper is already installed."
             }
         }
 
@@ -108,7 +109,7 @@ enum HighballHelperInstaller {
             }
             throw error
         }
-        return "Installed the verified Highball \(version) helper."
+        return "Installed the verified Highball helper for Highball \(appVersion)."
     }
 
     private static func sha256(of file: URL) throws -> String {
@@ -133,11 +134,11 @@ private enum HelperInstallError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .highballVersion:
-            return "Install Highball 0.10.26 before installing its Game Installer helper."
+            return "Install Highball before installing its Game Installer helper."
         case .resourcesMissing:
             return "The matching Highball helper files are missing from this Mac app. Re-download the Mac app."
         case .provenanceMismatch:
-            return "The bundled helper is for a different Highball build. It was not installed."
+            return "The bundled helper has unexpected build provenance. It was not installed."
         case .bundleHashMismatch:
             return "The bundled Highball helper failed its integrity check. It was not installed."
         case .stagedHashMismatch:

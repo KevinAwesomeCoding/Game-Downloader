@@ -242,8 +242,9 @@ CONFIG = {
 ```
 
 - If `manifest_url` is **blank**, games load from the local `games.json`.
-- If `manifest_url` is **set**, the app fetches it first and falls back to the
-  local `games.json` if the fetch fails.
+- If `manifest_url` is **set**, the app loads its saved catalog on startup.
+  Click **Refresh** to fetch the online catalog; if that fetch fails, the saved
+  catalog remains available.
 - `default_install_subfolder`: when `True`, the game is installed into a
   subfolder named after the game inside the folder you pick
   (e.g. picking `C:\Games` installs to `C:\Games\Gang Beasts`). When `False`,

@@ -87,11 +87,12 @@ except ImportError as _qt_err:
 # CONFIG
 # ---------------------------------------------------------------------------
 CONFIG = {
-    "manifest_url": "https://raw.githubusercontent.com/KevinAwesomeCoding/Game-Downloader/main/games.json",
+    "manifest_url": "https://api.github.com/repos/KevinAwesomeCoding/Game-Downloader/contents/games.json?ref=main",
     "window_title": "Game Installer",
     "default_install_subfolder": True
 }
 PREVIOUS_CATALOG_URLS = {
+    "https://raw.githubusercontent.com/KevinAwesomeCoding/Game-Downloader/main/games.json",
     "https://gitlab.com/kevinanil-projects/Game-Downloader/-/raw/main/games.json",
     "https://gitlab.com/api/v4/projects/88321703/releases/permalink/latest/downloads/games.json",
     "https://gitlab.com/kevinanil-projects/Game-Downloader/-/releases/permalink/latest/downloads/games.json",
@@ -99,7 +100,6 @@ PREVIOUS_CATALOG_URLS = {
 
 # Bundled fallback manifest, looked up next to this file / the exe.
 LOCAL_MANIFEST = "games.json"
-CATALOG_AUTO_REFRESH_INTERVAL_MS = 5_000
 ZIP_PASSWORD = b"online-fix.me"
 
 # Network timeouts (connect, read) in seconds, and download chunk size.
@@ -1542,7 +1542,8 @@ class ManifestLoader(QObject):
                 etag = prefs.get("catalog_etag", "")
                 req = urllib.request.Request(
                     self.manifest_url,
-                    headers={"User-Agent": "GameInstaller/1.0", "Cache-Control": "no-cache"},
+                    headers={"User-Agent": "GameInstaller/1.0", "Cache-Control": "no-cache",
+                             "Accept": "application/vnd.github.raw+json"},
                 )
                 if etag and prefs.get("catalog_etag_url") == self.manifest_url:
                     req.add_header("If-None-Match", etag)
@@ -5639,9 +5640,7 @@ class MainWindow(QMainWindow):
 
         self.manifest_thread = None
         self.manifest_worker = None
-        self._manifest_background_refresh = False
         self._manual_catalog_refresh_requested = False
-        self._catalog_refresh_timer = None
         self._spacewar_check_done = False  # fires at most once per session
         self._update_thread = None
         self._update_worker = None
@@ -5688,10 +5687,6 @@ class MainWindow(QMainWindow):
         self.stack.currentChanged.connect(self._sync_navigation)
 
         self.load_manifest()
-        self._catalog_refresh_timer = QTimer(self)
-        self._catalog_refresh_timer.setInterval(CATALOG_AUTO_REFRESH_INTERVAL_MS)
-        self._catalog_refresh_timer.timeout.connect(self._refresh_catalog_automatically)
-        self._catalog_refresh_timer.start()
         # Let the first window paint, then check without holding up the GUI.
         schedule_background_check(QTimer.singleShot, self._start_update_check)
         self._update_timer = QTimer(self)
@@ -6050,11 +6045,6 @@ class MainWindow(QMainWindow):
         self.catalog_save_url_btn.clicked.connect(self._save_catalog_url)
         lay.addWidget(self.catalog_save_url_btn)
 
-        self.catalog_auto_check = QCheckBox("Automatically update from this link when Game Installer opens")
-        self.catalog_auto_check.setChecked(bool(catalog_prefs.get("catalog_auto_update", True)))
-        self.catalog_auto_check.toggled.connect(self._on_catalog_auto_toggled)
-        lay.addWidget(self.catalog_auto_check)
-
         self.catalog_file_label = QLabel("A selected file is copied into Game Installer's own data folder.")
         self.catalog_file_label.setObjectName("SubInfo")
         self.catalog_file_label.setWordWrap(True)
@@ -6322,8 +6312,6 @@ class MainWindow(QMainWindow):
         is_paste = mode == "paste"
         self.catalog_url_edit.setVisible(is_url)
         self.catalog_save_url_btn.setVisible(is_url)
-        self.catalog_auto_check.setVisible(is_url)
-        self.catalog_auto_check.setEnabled(is_url)
         self.catalog_file_label.setVisible(is_local or is_paste)
         self.catalog_choose_file_btn.setVisible(is_local or is_paste)
         self.catalog_json_edit.setVisible(is_paste)
@@ -6331,11 +6319,6 @@ class MainWindow(QMainWindow):
         if mode == "url" and self.catalog_source_combo.currentIndex() == 0:
             prefs["catalog_url"] = CONFIG["manifest_url"]
             self.catalog_url_edit.setText(CONFIG["manifest_url"])
-        save_prefs(prefs)
-
-    def _on_catalog_auto_toggled(self, checked):
-        prefs = load_prefs()
-        prefs["catalog_auto_update"] = bool(checked)
         save_prefs(prefs)
 
     def _save_catalog_url(self):
@@ -6438,13 +6421,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Desktop shortcuts", "\n".join(lines))
 
     # -- manifest loading ---------------------------------------------------
-    def _refresh_catalog_automatically(self):
-        prefs = load_prefs()
-        if prefs.get("catalog_mode", "url") != "url" or not prefs.get("catalog_auto_update", True):
-            return
-        self.load_manifest(background=True)
-
-    def load_manifest(self, manual: bool = False, background: bool = False, cached_only: bool = False):
+    def load_manifest(self, manual: bool = False, cached_only: bool = False):
         if self.manifest_thread is not None:
             if manual:
                 self._manual_catalog_refresh_requested = True
@@ -6452,12 +6429,10 @@ class MainWindow(QMainWindow):
         prefs = load_prefs()
         mode = "cached" if cached_only else prefs.get("catalog_mode", "url")
         url = prefs.get("catalog_url", CONFIG["manifest_url"])
-        if mode == "url" and not manual and not prefs.get("catalog_auto_update", True):
+        if mode == "url" and not manual:
             mode = "cached"
-        self._manifest_background_refresh = background
-        if not background:
-            self.refresh_btn.setEnabled(False)
-            self.stack.setCurrentWidget(self.loading_page)
+        self.refresh_btn.setEnabled(False)
+        self.stack.setCurrentWidget(self.loading_page)
 
         self.manifest_thread = QThread()
         self.manifest_worker = ManifestLoader(url if mode == "url" else "", mode)
@@ -6486,20 +6461,16 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(list, str)
     def _on_manifest_loaded(self, games, source):
-        background = self._manifest_background_refresh
         self._teardown_manifest_thread()
         self._current_games = games
         self.download_manager.restore_interrupted(games)
-        if not background:
-            self._search_bar.clear()
+        self._search_bar.clear()
         self._on_search_changed(self._search_bar.text())
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
         self.updated_label.setText(f"Last updated {stamp}  ·  {source}")
-        if not background:
-            self.stack.setCurrentWidget(self.content_page)
+        self.stack.setCurrentWidget(self.content_page)
         # Defer the Spacewar check until after the cards are painted.
-        if not background:
-            QTimer.singleShot(400, self._maybe_prompt_spacewar)
+        QTimer.singleShot(400, self._maybe_prompt_spacewar)
         self._run_queued_manual_catalog_refresh()
 
     @pyqtSlot()
@@ -6514,12 +6485,7 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(str)
     def _on_manifest_failed(self, message):
-        background = self._manifest_background_refresh
         self._teardown_manifest_thread()
-        if background and self._current_games:
-            self.updated_label.setToolTip(message)
-            self._run_queued_manual_catalog_refresh()
-            return
         self.error_label.setText(message)
         self.stack.setCurrentWidget(self.error_page)
         self._run_queued_manual_catalog_refresh()

@@ -9,6 +9,7 @@ struct InstallJob: Codable, Identifiable {
     var message = "Waiting in queue"
     var done: Int64 = 0
     var total: Int64 = 0
+    var extractionLogPath: String?
     var installPath: String?
     var recipeAvailable = false
     var registered = false

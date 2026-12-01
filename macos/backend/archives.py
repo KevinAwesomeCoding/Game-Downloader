@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
 import zipfile
@@ -51,13 +52,61 @@ def find_tool(name):
     return None
 
 
-def run_tool(command, stop=lambda: False):
+def run_tool(command, stop=lambda: False, progress=lambda percent: None,
+             volume_opened=lambda name: None):
     with tempfile.TemporaryFile() as log:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   bufsize=0,
+                                   env=dict(os.environ, LC_ALL="C", LANG="C"))
+        callback_errors = []
+        def collect_output():
+            tail = ""
+            pending = ""
+            while True:
+                chunk = process.stdout.read(4096)
+                if not chunk:
+                    lines = re.split(r"[\r\n]+", pending)
+                    for line in lines:
+                        match = re.match(r"\s*Extracting from\s+(.+?)\s*$", line, re.IGNORECASE)
+                        if match:
+                            try:
+                                volume_opened(match.group(1).strip().strip('"'))
+                            except BaseException as error:
+                                callback_errors.append(error)
+                                process.terminate()
+                    return
+                log.write(chunk)
+                decoded = chunk.decode("utf-8", "replace")
+                pending += decoded
+                lines = re.split(r"[\r\n]+", pending)
+                pending = lines.pop()
+                for line in lines:
+                    match = re.match(r"\s*Extracting from\s+(.+?)\s*$", line, re.IGNORECASE)
+                    if match:
+                        try:
+                            volume_opened(match.group(1).strip().strip('"'))
+                        except BaseException as error:
+                            callback_errors.append(error)
+                            process.terminate()
+                tail = (tail + decoded)[-4096:]
+                percentages = re.findall(r"(?<!\d)(\d{1,3})\s*%", tail)
+                if percentages:
+                    try:
+                        progress(min(100, max(0, int(percentages[-1]))))
+                    except BaseException as error:
+                        callback_errors.append(error)
+                        process.terminate()
+
+        reader = threading.Thread(target=collect_output, daemon=True, name="archive-output-reader")
+        reader.start()
         try:
             while process.poll() is None:
                 checkpoint(stop)
                 time.sleep(0.1)
+            reader.join()
+            if callback_errors:
+                raise ValueError(f"Archive progress handling failed: {callback_errors[0]}")
             log.seek(0)
             output = log.read().decode("utf-8", "replace")
             if process.returncode:
@@ -71,6 +120,7 @@ def run_tool(command, stop=lambda: False):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+                reader.join(timeout=1)
 
 
 def list_archive_entries(archive, stop=lambda: False):
@@ -108,6 +158,20 @@ def list_archive_entries(archive, stop=lambda: False):
     return entries
 
 
+def extraction_manifest(archive, stop=lambda: False):
+    """Return the validated file paths and sizes needed to resume one archive."""
+    archive = Path(archive)
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as zipped:
+            entries = [{"name": item.filename, "size": item.file_size,
+                        "is_directory": item.is_dir(),
+                        "is_link": stat.S_ISLNK(item.external_attr >> 16)}
+                       for item in zipped.infolist()]
+        validate_entries([(item["name"], item["is_link"]) for item in entries])
+        return entries
+    return list_archive_entries(archive, stop)
+
+
 def verify_extracted_entries(entries, destination):
     destination = Path(destination)
     for entry in entries:
@@ -123,18 +187,36 @@ def verify_extracted_entries(entries, destination):
                 raise ValueError("Extracted symbolic links are not supported.")
 
 
+def _prepare_destination(destination, entries, allow_overwrite):
+    """Create/validate a destination and reject main-archive collisions early."""
+    destination = Path(destination)
+    if destination.is_symlink():
+        raise ValueError("The extraction destination is a symbolic link.")
+    destination.mkdir(parents=True, exist_ok=True)
+    if not allow_overwrite:
+        for entry in entries:
+            if entry["is_directory"]:
+                continue
+            target = destination / safe_path(entry["name"])
+            if target.exists() or target.is_symlink():
+                raise ValueError(f"Archive parts contain a duplicate file: {entry['name']}")
+
+
 def extract_with_7zz(archive, destination, stop=lambda: False,
-                     progress=lambda done, total: None):
+                     progress=lambda done, total: None, allow_overwrite=False):
     destination = Path(destination)
     entries = list_archive_entries(archive, stop)
+    _prepare_destination(destination, entries, allow_overwrite)
     required = sum(entry["size"] for entry in entries)
-    if required > shutil.disk_usage(destination).free:
+    if not allow_overwrite and required > shutil.disk_usage(destination).free:
         raise ValueError("Not enough free space to extract this archive.")
     seven_zip = find_tool("7zz")
-    run_tool([seven_zip, "x", "-y", "-bso0", "-bsp0",
-              f"-p{PASSWORD.decode()}", f"-o{destination}", str(archive)], stop)
+    run_tool([seven_zip, "x", "-y", "-bso0", "-bsp1",
+              "-aoa" if allow_overwrite else "-aos",
+              f"-p{PASSWORD.decode()}", f"-o{destination}", str(archive)], stop,
+             lambda percent: progress(required * percent // 100, required))
     verify_extracted_entries(entries, destination)
-    progress(len(entries), len(entries))
+    progress(required, required)
 
 
 def is_rar_volume_set(archives, stop=lambda: False):
@@ -152,7 +234,8 @@ def is_rar_volume_set(archives, stop=lambda: False):
 
 
 def extract_rar_volume_set(archives, destination, stop=lambda: False,
-                           progress=lambda done, total: None):
+                           progress=lambda done, total: None, allow_overwrite=False,
+                           volume_opened=lambda name: None):
     """Extract a complete RAR volume set once, starting at its first volume."""
     archives, destination = [Path(item) for item in archives], Path(destination)
     unrar = find_tool("unrar")
@@ -162,27 +245,45 @@ def extract_rar_volume_set(archives, destination, stop=lambda: False,
         raise ValueError("The supplied files are not a complete RAR volume set.")
 
     entries = list_archive_entries(archives[0], stop)
+    _prepare_destination(destination, entries, allow_overwrite)
     required = sum(entry["size"] for entry in entries)
-    destination.mkdir()
-    if required > shutil.disk_usage(destination).free:
-        raise ValueError("Not enough free space to extract this archive.")
-    run_tool([unrar, "x", "-idq", "-o-", f"-p{PASSWORD.decode()}",
-              str(archives[0]), str(destination) + os.sep], stop)
+    if not allow_overwrite:
+        available = shutil.disk_usage(destination).free
+        reclaimable = sum(archive.stat().st_size for archive in archives
+                          if archive.stat().st_dev == destination.stat().st_dev)
+        reserve = 1024 ** 3
+        if required + reserve > available + reclaimable:
+            raise ValueError(
+                "Not enough free space to extract this archive, even after safely consumed RAR volumes are removed. "
+                f"The archive expands to {required} bytes; this volume has {available} bytes free plus "
+                f"{reclaimable} bytes of removable archive volumes."
+            )
+    run_tool([unrar, "x", "-o+" if allow_overwrite else "-o-", f"-p{PASSWORD.decode()}",
+              str(archives[0]), str(destination) + os.sep], stop,
+             lambda percent: progress(required * percent // 100, required),
+             volume_opened=volume_opened)
     verify_extracted_entries(entries, destination)
-    progress(len(entries), len(entries))
+    progress(required, required)
 
 
-def extract(archive, destination, stop=lambda: False, progress=lambda done, total: None):
+def extract(archive, destination, stop=lambda: False, progress=lambda done, total: None,
+            allow_overwrite=False):
     archive, destination = Path(archive), Path(destination)
-    destination.mkdir()  # Never extract onto existing files, even in a failed staging directory.
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as zipped:
             entries = zipped.infolist()
-            validate_entries([(entry.filename, stat.S_ISLNK(entry.external_attr >> 16)) for entry in entries])
+            extracted_entries = [{"name": entry.filename, "size": entry.file_size,
+                                  "is_directory": entry.is_dir(),
+                                  "is_link": stat.S_ISLNK(entry.external_attr >> 16)}
+                                 for entry in entries]
+            validate_entries([(entry["name"], entry["is_link"]) for entry in extracted_entries])
+            _prepare_destination(destination, extracted_entries, allow_overwrite)
             required = sum(entry.file_size for entry in entries)
-            if required > shutil.disk_usage(destination).free:
+            if not allow_overwrite and required > shutil.disk_usage(destination).free:
                 raise ValueError("Not enough free space to extract this archive.")
             last_report = 0
+            total_bytes = sum(entry.file_size for entry in entries)
+            done_bytes = 0
             for index, entry in enumerate(entries):
                 checkpoint(stop)
                 target = destination / safe_path(entry.filename)
@@ -191,22 +292,23 @@ def extract(archive, destination, stop=lambda: False, progress=lambda done, tota
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     try:
-                        with zipped.open(entry, pwd=PASSWORD) as source, target.open("xb") as output:
+                        with zipped.open(entry, pwd=PASSWORD) as source, target.open("wb" if allow_overwrite else "xb") as output:
                             while chunk := source.read(256 * 1024):
                                 checkpoint(stop)
                                 output.write(chunk)
+                                done_bytes += len(chunk)
                     except NotImplementedError as exc:
                         raise ValueError("This ZIP encryption/compression is not supported by the preview.") from exc
                 now = time.monotonic()
                 if now - last_report >= 0.2 or index + 1 == len(entries):
-                    progress(index + 1, len(entries))
+                    progress(done_bytes, total_bytes)
                     last_report = now
     else:
         with archive.open("rb") as stream:
             signature = stream.read(8)
         if not signature.startswith((b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c")):
             raise ValueError("Downloaded file is not a supported ZIP, RAR, or 7z archive.")
-        extract_with_7zz(archive, destination, stop, progress)
+        extract_with_7zz(archive, destination, stop, progress, allow_overwrite)
 
 
 def content_root(directory):

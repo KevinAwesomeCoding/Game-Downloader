@@ -13,10 +13,10 @@ import time
 import urllib.parse
 import urllib.request
 
-from archives import (content_root, extract, extract_rar_volume_set, find_tool,
+from archives import (content_root, extract, extract_rar_volume_set, extraction_manifest, find_tool,
                       is_rar_volume_set, merge_archive_part, merge_repair, safe_path)
 from downloads import (Downloader, Stopped, atomic_json, checkpoint, download_host_name,
-                       fetch_with_backup, fetch_with_retry, parts, sha256)
+                       canonical_source, fetch_with_backup, fetch_with_retry, parts, sha256)
 from host_resolver_client import provider_for, resolve_source
 from highball import Highball
 from itch_login import sign_in, token_destination
@@ -68,6 +68,23 @@ def highball_recipe(receipt):
     }
 
 
+def verified_cached_archive(path, sources):
+    """Return true when a completed archive receipt matches one of the catalog links."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        record = json.loads(Path(str(path) + ".json").read_text())
+        choices = {canonical_source(source["url"]) for source in sources if source.get("url")}
+        size = record.get("expected_size") or record.get("total")
+        return (record.get("complete") is True
+                and record.get("source") in choices
+                and type(size) is int and size > 0
+                and path.stat().st_size == size)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def publish_directory(source, destination):
     # macOS's exclusive rename atomically refuses even an empty existing target.
     if sys.platform != "darwin":
@@ -107,6 +124,84 @@ class JobStaging:
 
 def cleanup_staging_after_success(parent):
     shutil.rmtree(parent, ignore_errors=True)
+
+
+def load_extraction_journal(path, job, install_path, working_root):
+    """Load only this job's journal; incomplete output is never trusted as complete."""
+    path = Path(path)
+    try:
+        if path.is_symlink():
+            raise WorkspaceError("The extraction log is a symbolic link; it was not used.")
+        record = json.loads(path.read_text())
+        if (record.get("jobID") == job["id"] and record.get("gameID") == job["game"]["id"]
+                and record.get("installPath") == str(install_path)
+                and record.get("workingRoot") == str(working_root)
+                and isinstance(record.get("steps"), dict)
+                and isinstance(record.get("archiveRecords"), dict)):
+            return record
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"version": 1, "jobID": job["id"], "gameID": job["game"]["id"],
+            "installPath": str(install_path), "workingRoot": str(working_root),
+            "steps": {}, "archiveRecords": {}}
+
+
+def manifest_outputs_match(root, entries):
+    root = Path(root)
+    try:
+        for entry in entries:
+            if entry.get("is_directory"):
+                continue
+            relative = safe_path(entry["name"])
+            target = root
+            for component in relative.parts:
+                target = target / component
+                if target.is_symlink():
+                    return False
+            if (target.is_symlink() or not target.is_file()
+                    or target.stat().st_size != entry["size"]):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def remove_manifest_outputs(root, entries):
+    """Discard only files from an interrupted archive step before retrying it."""
+    root = Path(root)
+    for entry in entries:
+        if entry.get("is_directory"):
+            continue
+        relative = safe_path(entry["name"])
+        target = root
+        for component in relative.parts:
+            target = target / component
+            if target.is_symlink():
+                raise ValueError("An interrupted extraction left a symbolic link; it was not removed.")
+        if target.is_file():
+            target.unlink()
+    for entry in entries:
+        path = root / safe_path(entry["name"])
+        parent = path.parent
+        while parent != root:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+
+def remove_completed_archive(path):
+    """Free a source archive only after its extracted output and journal are durable."""
+    path = Path(path)
+    for candidate in (path, Path(str(path) + ".json"), Path(str(path) + ".part"),
+                      Path(str(path) + ".part.json")):
+        if candidate.is_symlink():
+            raise ValueError("A cached archive sidecar is a symbolic link; it was left untouched.")
+        if candidate.is_file():
+            candidate.unlink()
 
 
 class ArchiveSetProgress:
@@ -245,6 +340,46 @@ def install(job, cache, stop=lambda: False, notify=emit, downloader=None, state=
                 cleanup_staging_after_success(Path(cache) / ".staging")
                 return receipt
         raise ValueError("Destination already exists. Choose another install folder; no existing files were overwritten.")
+    staging_parent = cache / ".staging"
+    if staging_parent.is_symlink():
+        raise WorkspaceError("The extraction workspace is a symbolic link; no files were written.")
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    install_root = staging_parent / "installation"
+    if install_root.is_symlink():
+        raise WorkspaceError("The extraction workspace is a symbolic link; no files were written.")
+    journal_path = cache / "extraction-progress.json"
+    journal = load_extraction_journal(journal_path, job, destination, install_root)
+    install_root.mkdir(parents=True, exist_ok=True)
+
+    def save_journal():
+        atomic_json(journal_path, journal)
+
+    def saved_step(label, index, source, backup):
+        step = journal["steps"].get(f"{label}:{index}", {})
+        records = journal["archiveRecords"].get(label, [])
+        record = records[index] if index < len(records) else {}
+        output_root = content_root(install_root) if label in {"update", "repair"} else install_root
+        if (step.get("status") != "complete"
+                or record.get("source") != canonical_source(source["url"])
+                or record.get("backup") != (canonical_source(backup["url"]) if backup else "")
+                or not manifest_outputs_match(output_root, step.get("entries", []))):
+            return None
+        return step, record
+
+    main_volume_step = journal["steps"].get("main:volume-set", {})
+    saved_main_records = journal["archiveRecords"].get("main", [])
+    can_skip_volume_set = (
+        main_volume_step.get("status") == "complete"
+        and len(saved_main_records) == len(main)
+        and all(saved_main_records[i].get("source") == canonical_source(source["url"])
+                and saved_main_records[i].get("backup") == (canonical_source(main_backups[i]["url"]) if main_backups else "")
+                for i, source in enumerate(main))
+        and manifest_outputs_match(install_root, main_volume_step.get("entries", []))
+    )
+    can_skip_main_archives = all(
+        saved_step("main", index, source, main_backups[index] if main_backups else None) is not None
+        for index, source in enumerate(main)
+    )
     all_hashes = []
     all_records = []
     archives = []
@@ -254,10 +389,27 @@ def install(job, cache, stop=lambda: False, notify=emit, downloader=None, state=
             all_records.append([])
             archives.append([])
             continue
+        if label == "main" and can_skip_volume_set:
+            hashes = [record["sha256"] for record in saved_main_records]
+            files = [cache / ("main" + (f".part{i + 1}.rar" if len(sources) > 1 else ".archive"))
+                     for i in range(len(sources))]
+            all_hashes.append(hashes)
+            all_records.append([{"bytes": record["bytes"], "sha256": record["sha256"]}
+                                for record in saved_main_records])
+            archives.append(files)
+            continue
         progress = ArchiveSetProgress(label, sources, backups, cache, stop)
         hashes, files = [], []
         for index, source in enumerate(sources):
             checkpoint(stop)
+            backup_source_record = backups[index] if backups else None
+            prior = saved_step(label, index, source, backup_source_record)
+            if prior is not None:
+                step, record = prior
+                hashes.append(record["sha256"])
+                suffix = f".part{index + 1}.rar" if len(sources) > 1 else ".archive"
+                files.append(cache / (label + suffix))
+                continue
             suffix = f".part{index + 1}.rar" if len(sources) > 1 else ".archive"
             filename = cache / (label + suffix)
             active_host = {"name": download_host_name(source["url"])}
@@ -274,7 +426,12 @@ def install(job, cache, stop=lambda: False, notify=emit, downloader=None, state=
                 notify("downloading", f"Downloading {label} {part + 1}/{len(sources)} via {active_host['name']}",
                        done=done, total=total, **progress.fields(part, done, total))
 
-            notify("downloading", f"Downloading {label} archive {index + 1} of {len(sources)} via {active_host['name']}…",
+            cached_sources = [source] + ([backups[index]] if backups else [])
+            cached = verified_cached_archive(filename, cached_sources)
+            message = (f"Verifying cached {label} archive {index + 1} of {len(sources)}…"
+                       if cached else
+                       f"Downloading {label} archive {index + 1} of {len(sources)} via {active_host['name']}…")
+            notify("downloading", message,
                    done=0, total=0, **progress.fields(index, 0, 0))
             transfer = downloader or Downloader(stop=stop, progress=report_progress,
                 status=lambda message: notify("downloading", message, done=0, total=0),
@@ -291,68 +448,173 @@ def install(job, cache, stop=lambda: False, notify=emit, downloader=None, state=
                 digest = fetch_once()
             hashes.append(digest)
             files.append(filename)
+            records = journal["archiveRecords"].setdefault(label, [])
+            while len(records) <= index:
+                records.append({})
+            records[index] = {
+                "source": canonical_source(source["url"]),
+                "backup": canonical_source(backup_source) if backup_source else "",
+                "sha256": digest,
+                "bytes": filename.stat().st_size,
+            }
+            save_journal()
         all_hashes.append(hashes)
-        all_records.append([{"bytes": archive.stat().st_size, "sha256": digest}
-                            for archive, digest in zip(files, hashes)])
+        records = journal["archiveRecords"].get(label, [])
+        all_records.append([{"bytes": records[index]["bytes"], "sha256": digest}
+                            for index, digest in enumerate(hashes)])
         archives.append(files)
     checkpoint(stop)
     check_workspace(workspace_job, required_free=1)
-    # All install/repair changes happen in a private sibling directory; publish only on success.
-    staging_parent = cache / ".staging"
-    with JobStaging(staging_parent) as temporary:
-        staging = Path(temporary)
-        check_workspace(workspace_job, required_free=1)
-        main_parts = archives[0]
-        root = None
-        if is_rar_volume_set(main_parts, stop):
-            notify("extracting", f"Extracting one RAR archive across {len(main_parts)} volumes…", done=0, total=0)
-            root = staging / "main-volume-set"
-            extract_rar_volume_set(main_parts, root, stop,
-                                  lambda done, total: notify(
-                                      "extracting", "Extracting the complete RAR volume set…",
-                                      done=done, total=total))
-            root = content_root(root)
+    main_parts = archives[0]
+    recorded_mode = journal.get("mainArchiveMode")
+    has_prior_independent_step = any(
+        journal["steps"].get(f"main:{index}", {}).get("status") in {"extracting", "complete"}
+        for index in range(len(main_parts))
+    )
+    if can_skip_volume_set or recorded_mode == "volume-set":
+        main_is_volume_set = True
+    elif recorded_mode == "independent" or can_skip_main_archives or has_prior_independent_step:
+        main_is_volume_set = False
+    else:
+        main_is_volume_set = is_rar_volume_set(main_parts, stop)
+    journal["mainArchiveMode"] = "volume-set" if main_is_volume_set else "independent"
+    save_journal()
+    completed_steps = 0
+
+    def extract_step(key, label, archive_files, output_entries, message, *, target_root=None,
+                     volume_set=False, overwrite=False):
+        nonlocal completed_steps
+        target_root = Path(target_root or install_root)
+        total_bytes = sum(entry.get("size", 0) for entry in output_entries
+                          if not entry.get("is_directory"))
+        previous = journal["steps"].get(key, {})
+        if previous.get("status") == "complete":
+            if manifest_outputs_match(target_root, previous.get("entries", [])):
+                completed_steps += 1
+                notify("extracting" if label == "main" else "repairing", message,
+                       done=total_bytes, total=total_bytes, logPath=str(journal_path))
+                return
+            if not all(Path(archive).is_file() for archive in archive_files):
+                raise ValueError("A completed extraction no longer matches its log, and its downloaded archive was already removed. Download the archive again to repair this install.")
+        entries = output_entries
+        if previous.get("status") == "extracting" and not overwrite:
+            remove_manifest_outputs(target_root, previous.get("entries", []))
+        journal["status"] = "extracting" if label == "main" else "repairing"
+        journal["steps"][key] = {"status": "extracting", "process": key, "message": message,
+                                 "progressBytes": 0, "totalBytes": total_bytes,
+                                 "entries": entries,
+                                 "archiveIndexes": [str(path) for path in archive_files],
+                                 "volumeSet": volume_set, "updatedAt": int(time.time())}
+        save_journal()
+        status = "extracting" if label == "main" else "repairing"
+        notify(status, message, done=0, total=total_bytes, logPath=str(journal_path))
+        last_journal_write = [time.monotonic()]
+
+        def report_progress(done, total):
+            notify(status, message, done=done, total=total, logPath=str(journal_path))
+            now = time.monotonic()
+            if now - last_journal_write[0] >= 10:
+                journal["steps"][key]["progressBytes"] = done
+                journal["steps"][key]["updatedAt"] = int(time.time())
+                save_journal()
+                last_journal_write[0] = now
+
+        if volume_set:
+            volume_indexes = {path.name: index for index, path in enumerate(archive_files)}
+            last_opened_volume = [-1]
+
+            def volume_opened(name):
+                basename = Path(name.replace("\\", "/")).name
+                index = volume_indexes.get(basename)
+                if index is None or index <= last_opened_volume[0]:
+                    return
+                freed = 0
+                for consumed in range(index):
+                    archive = archive_files[consumed]
+                    if archive.is_file():
+                        freed += archive.stat().st_size
+                        remove_completed_archive(archive)
+                last_opened_volume[0] = index
+                journal["steps"][key]["currentVolume"] = index + 1
+                journal["steps"][key]["releasedVolumes"] = index
+                journal["steps"][key]["updatedAt"] = int(time.time())
+                save_journal()
+                notify(status,
+                       f"Extracting RAR volume {index + 1} of {len(archive_files)}; released {index} consumed volume(s) ({freed} bytes).",
+                       done=journal["steps"][key].get("progressBytes", 0),
+                       total=total_bytes, logPath=str(journal_path))
+
+            extract_rar_volume_set(archive_files, target_root, stop,
+                                   report_progress,
+                                   allow_overwrite=overwrite,
+                                   volume_opened=volume_opened)
         else:
-            for index, archive in enumerate(main_parts):
-                notify("extracting", f"Extracting game archive {index + 1} of {len(main_parts)}…", done=0, total=0)
-                part_directory = staging / f"main-part-{index + 1}"
-                extract(archive, part_directory, stop,
-                        lambda done, total, i=index: notify(
-                            "extracting", f"Extracting game archive {i + 1} of {len(main_parts)}…",
-                            done=done, total=total))
-                part_root = content_root(part_directory)
-                if root is None:
-                    root = part_root
-                else:
-                    merge_archive_part(part_root, root)
-        if updates:
-            if len(updates) != 1:
-                raise ValueError("Multipart update archives are not supported yet.")
-            notify("repairing", "Extracting and applying the game update…", done=0, total=0)
-            extract(archives[1][0], staging / "update", stop)
-            merge_repair(staging / "update", root, stop)
-        if repairs:
-            notify("repairing", "Extracting and applying the catalog repair…", done=0, total=0)
-            extract(archives[2][0], staging / "repair", stop)
-            merge_repair(staging / "repair", root, stop)
-        checkpoint(stop)
-        check_workspace(workspace_job, required_free=1)
-        setup = apply_universal_setup({
-            "gameID": game["id"], "installPath": root,
-            "mainArchives": all_records[0], "repairArchives": all_records[2],
-        })
-        matched = setup["readyForHighball"]
-        receipt = {"jobID": job["id"], "gameID": game["id"], "gameName": game["name"],
-                   "thumbnail": game.get("thumbnail"),
-                   "installPath": str(destination), "mainHashes": all_hashes[0], "updateHashes": all_hashes[1], "repairHashes": all_hashes[2],
-                   "mainArchiveRecords": all_records[0], "updateArchiveRecords": all_records[1], "repairArchiveRecords": all_records[2],
-                   "recordedRecipeAvailable": matched, "universalSetup": setup}
-        atomic_json(root / ".game-installer-receipt.json", receipt)
-        atomic_json(receipt_path, receipt)  # Allows recovery if app exits just after the directory rename.
-        check_workspace(workspace_job, required_free=1)
-        if destination.exists() or destination.is_symlink():
-            raise ValueError("Destination appeared during installation; existing files were not overwritten.")
-        publish_directory(root, destination)
+            extract(archive_files[0], target_root, stop, report_progress,
+                    allow_overwrite=overwrite)
+        journal["steps"][key].update({"status": "complete", "progressBytes": total_bytes,
+                                      "updatedAt": int(time.time())})
+        save_journal()
+        for archive in archive_files:
+            remove_completed_archive(archive)
+        completed_steps += 1
+        notify(status, message, done=total_bytes, total=total_bytes, logPath=str(journal_path))
+
+    if main_is_volume_set:
+        key = "main:volume-set"
+        existing = journal["steps"].get(key, {})
+        entries = existing.get("entries") if existing.get("status") in {"extracting", "complete"} else None
+        if entries is None:
+            entries = extraction_manifest(main_parts[0], stop)
+        extract_step(key, "main", main_parts, entries,
+                     f"Extracting split RAR archive across {len(main_parts)} volumes…",
+                     volume_set=True)
+    else:
+        for index, archive in enumerate(main_parts):
+            key = f"main:{index}"
+            existing = journal["steps"].get(key, {})
+            entries = existing.get("entries") if existing.get("status") in {"extracting", "complete"} else None
+            if entries is None:
+                entries = extraction_manifest(archive, stop)
+            extract_step(key, "main", [archive], entries,
+                         f"Extracting game archive {index + 1} of {len(main_parts)}…")
+    root = content_root(install_root)
+    for label, group in (("update", updates), ("repair", repairs)):
+        if len(group) > 1:
+            raise ValueError(f"Multipart {label} archives are not supported yet.")
+        for index, archive in enumerate(archives[1 if label == "update" else 2]):
+            key = f"{label}:{index}"
+            existing = journal["steps"].get(key, {})
+            entries = existing.get("entries") if existing.get("status") in {"extracting", "complete"} else None
+            if entries is None:
+                entries = extraction_manifest(archive, stop)
+            game_root = content_root(install_root)
+            extract_step(key, label, [archive], entries,
+                         "Extracting and applying the game update…" if label == "update"
+                         else "Extracting and applying the catalog repair…",
+                         target_root=game_root,
+                         overwrite=True)
+    root = content_root(install_root)
+    checkpoint(stop)
+    check_workspace(workspace_job, required_free=1)
+    setup = apply_universal_setup({
+        "gameID": game["id"], "installPath": root,
+        "mainArchives": all_records[0], "repairArchives": all_records[2],
+    })
+    matched = setup["readyForHighball"]
+    receipt = {"jobID": job["id"], "gameID": game["id"], "gameName": game["name"],
+               "thumbnail": game.get("thumbnail"),
+               "installPath": str(destination), "mainHashes": all_hashes[0], "updateHashes": all_hashes[1], "repairHashes": all_hashes[2],
+               "mainArchiveRecords": all_records[0], "updateArchiveRecords": all_records[1], "repairArchiveRecords": all_records[2],
+               "recordedRecipeAvailable": matched, "universalSetup": setup}
+    atomic_json(root / ".game-installer-receipt.json", receipt)
+    atomic_json(receipt_path, receipt)  # Allows recovery if app exits just after the directory rename.
+    check_workspace(workspace_job, required_free=1)
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Destination appeared during installation; existing files were not overwritten.")
+    publish_directory(root, destination)
+    journal["status"] = "installed"
+    journal["updatedAt"] = int(time.time())
+    save_journal()
     cleanup_staging_after_success(staging_parent)
     message = "Installed. Add to Highball when ready; multiplayer compatibility is not established by installation."
     message += "\n" + "\n".join(report_lines(setup["report"]))

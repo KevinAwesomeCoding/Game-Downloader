@@ -174,14 +174,17 @@ readiness check currently calls `python3`; the packaged consumer app will need
 a bundled runtime or a native Swift implementation. The preview is not signed
 or notarized for distribution.
 
-The demo requires local Python 3 and the previously installed Highball 0.10.22
+The demo requires local Python 3 and installs its reviewed Highball 0.10.26
 development helper at
-`~/Library/Application Support/Game-Downloader/HighballHelper/0.10.22/`. Its
-`build-manifest.json` must match the app and helper bytes. The spike README
-documents its build and GPL requirements. The helper is built from the reviewed
-upstream commit plus `macos/highball-steam.patch`; its manifest requires
-`steam_integration: steam-path-v1`. Existing unpatched helpers are rejected with
-an update direction. The complete patched source and patch accompany the helper.
+`~/Library/Application Support/Game-Downloader/HighballHelper/0.10.26/`. Its
+`build-manifest.json` is checked against the helper's source and binary bytes.
+The installed Highball app can use any release version string. The
+readiness check verifies the helper's required CLI commands and checks the
+installed Highball runtime. The spike README documents helper build and GPL requirements. The helper
+is built from a reviewed upstream commit plus `macos/highball-steam-0.10.26.patch`;
+its manifest requires `steam_integration: steam-path-v1`. Existing unpatched
+helpers are rejected with an update direction. The complete patched source and
+patch accompany the helper.
 Rebuild Highball from the nested repository as well to expose its override picker;
 Game Installer's helper setup does not replace Highball.app. The preview build compiles the pinned
 RARLAB UnRAR source and bundles its license and acknowledgements; it uses UnRAR

@@ -10,12 +10,15 @@ from unittest.mock import patch
 if sys.platform != "win32":
     raise unittest.SkipTest("Windows catalog loader tests")
 
-from main import CATALOG_AUTO_REFRESH_INTERVAL_MS, CONFIG, ManifestLoader, load_prefs
+from main import CONFIG, ManifestLoader, load_prefs
 
 
 class CatalogRefreshTests(unittest.TestCase):
-    def test_catalog_auto_refresh_interval_is_five_seconds(self):
-        self.assertEqual(CATALOG_AUTO_REFRESH_INTERVAL_MS, 5_000)
+    def test_default_catalog_uses_github_contents_endpoint(self):
+        self.assertEqual(
+            CONFIG['manifest_url'],
+            'https://api.github.com/repos/KevinAwesomeCoding/Game-Downloader/contents/games.json?ref=main',
+        )
 
     def test_old_defaults_migrate_but_custom_urls_are_preserved(self):
         with tempfile.TemporaryDirectory() as root, patch('main._prefs_dir', return_value=root):

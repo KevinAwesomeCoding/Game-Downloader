@@ -61,7 +61,7 @@ enum HighballReadinessError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .appMissing: return "Highball is missing or its version is not yet supported by this Game Installer build."
+        case .appMissing: return "Highball is missing or its version could not be read."
         case .helperMissing: return "The local Highball helper is not installed."
         case .helperVersionMismatch: return "The helper needs the Steam path integration. Install the helper bundled with this Game Installer build."
         case .helperHashMismatch: return "The helper does not match its local build manifest."
@@ -73,15 +73,8 @@ enum HighballReadinessError: LocalizedError {
 }
 
 enum HighballReadiness {
-    static let reviewedReleases = [
-        "0.10.22": "daa2095b9fd4abad0b9db7c57cacbd4d49a9e06e",
-        "0.10.26": "dbc36ebc67f75944fce0dd7994b060dcd68a67d1",
-    ]
-    static var version: String {
-        Bundle(url: URL(fileURLWithPath: "/Applications/Highball.app"))?
-            .infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.26"
-    }
-    static var reviewedCommit: String { reviewedReleases[version] ?? "" }
+    static let helperVersion = "0.10.26"
+    static let helperCommit = "dbc36ebc67f75944fce0dd7994b060dcd68a67d1"
 
     static func check() async throws -> ReadinessReport {
         try await Task.detached(priority: .userInitiated) {
@@ -93,12 +86,12 @@ enum HighballReadiness {
         let app = URL(fileURLWithPath: "/Applications/Highball.app", isDirectory: true)
         guard let appInfo = Bundle(url: app),
               let installedVersion = appInfo.infoDictionary?["CFBundleShortVersionString"] as? String,
-              reviewedReleases[installedVersion] != nil else {
+              !installedVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw HighballReadinessError.appMissing
         }
 
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appending(path: "Game-Downloader/HighballHelper/\(version)", directoryHint: .isDirectory)
+            .appending(path: "Game-Downloader/HighballHelper/\(helperVersion)", directoryHint: .isDirectory)
         let helper = support.appending(path: "highball")
         let manifestURL = support.appending(path: "build-manifest.json")
         guard FileManager.default.isExecutableFile(atPath: helper.path),
@@ -107,8 +100,8 @@ enum HighballReadiness {
             throw HighballReadinessError.helperMissing
         }
 
-        guard manifest["highball_version"] as? String == version,
-              manifest["source_commit"] as? String == reviewedCommit,
+        guard manifest["highball_version"] as? String == helperVersion,
+              manifest["source_commit"] as? String == helperCommit,
               manifest["steam_integration"] as? String == "steam-path-v1" else {
             throw HighballReadinessError.helperVersionMismatch
         }

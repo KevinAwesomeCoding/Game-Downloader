@@ -217,6 +217,23 @@ extension AppModel {
         job.targetBottle = selectedBottle
         job.prepareRecipes = prepareRecipes
         job.automaticAdd = automaticAdd
+        if game.id == "forza-horizon-6" {
+            let alert = NSAlert()
+            alert.messageText = "Continue Forza Horizon 6 from Cached Files?"
+            alert.informativeText = "If you have Forza Horizon 6 archive parts saved, choose the cache folder and Game Installer will resume from them. You can also start a fresh download."
+            alert.addButton(withTitle: "Choose Cache Folder")
+            alert.addButton(withTitle: "Start New Download")
+            alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                guard let workspace = chooseForzaCacheFolder(for: job) else { return }
+                job.workspacePath = workspace.path
+            case .alertSecondButtonReturn:
+                break
+            default:
+                return
+            }
+        }
         jobs.append(job)
         saveQueue()
         startNext()
@@ -341,10 +358,20 @@ extension AppModel {
                 self.updateJob(job.id) { item in
                     if item.status != "stopping" { item.status = event.status }
                     item.message = event.message
-                    item.done = event.done ?? item.done
-                    item.total = event.total ?? item.total
+                    if event.message.hasPrefix("Verifying cached ") {
+                        item.done = 0
+                        item.total = 0
+                    } else {
+                        item.done = event.done ?? item.done
+                        item.total = event.total ?? item.total
+                    }
                     item.installPath = event.installPath ?? item.installPath
+                    item.extractionLogPath = event.logPath ?? item.extractionLogPath
                     item.recipeAvailable = event.recipeAvailable ?? item.recipeAvailable
+                }
+                if event.message.hasPrefix("Verifying cached ") {
+                    self.downloadEstimates.removeValue(forKey: job.id)
+                    self.archiveProgress.removeValue(forKey: job.id)
                 }
                 self.updateDownloadEstimate(jobID: job.id, status: event.status,
                                             done: event.done ?? 0, total: event.total ?? 0,
@@ -418,16 +445,15 @@ extension AppModel {
 
     func retryJob(_ id: String) {
         guard let existing = jobs.first(where: { $0.id == id }) else { return }
-        if existing.game.id == "forza-horizon-6", existing.workspacePath == nil {
-            let defaultWorkspace = URL(fileURLWithPath: existing.installFolder, isDirectory: true)
-                .appending(path: ".game-installer-jobs", directoryHint: .isDirectory)
-                .appending(path: existing.id, directoryHint: .isDirectory)
-            if !Self.hasCachedArchiveParts(defaultWorkspace) {
-                chooseForzaCacheFolder(for: existing)
-                return
+        if existing.game.id == "forza-horizon-6" {
+            let workspace = existing.workspacePath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                ?? Self.workspaceURL(installFolder: existing.installFolder, jobID: existing.id)
+            if !Self.hasCachedArchiveParts(workspace) {
+                guard let selectedWorkspace = chooseForzaCacheFolder(for: existing) else { return }
+                updateJob(id) { $0.workspacePath = selectedWorkspace.path }
+            } else if existing.workspacePath == nil {
+                updateJob(id) { $0.workspacePath = workspace.standardizedFileURL.path }
             }
-            updateJob(id) { $0.workspacePath = defaultWorkspace.standardizedFileURL.path }
-            saveQueue()
         } else if existing.workspacePath == nil {
             updateJob(id) { $0.status = "paused"; $0.message = "Copy this job's existing files to the selected volume before resuming." }
             saveQueue()
@@ -444,49 +470,62 @@ extension AppModel {
         startNext()
     }
 
-    private func chooseForzaCacheFolder(for job: InstallJob) {
+    private func chooseForzaCacheFolder(for job: InstallJob) -> URL? {
         let panel = NSOpenPanel()
         panel.title = "Continue Forza Horizon 6 from Cached Files?"
-        panel.message = "Choose the Forza Horizon 6 job folder you moved to Storage at .game-installer-jobs/\(job.id). Game Installer will verify it is on the selected volume before resuming."
+        panel.message = "Choose the folder containing your Forza Horizon 6 archive parts. The cache will be moved into this install folder so Game Installer can safely resume it."
         panel.prompt = "Continue from Cache"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.directoryURL = URL(fileURLWithPath: job.installFolder, isDirectory: true)
-        guard panel.runModal() == .OK, let selected = panel.url else { return }
+        guard panel.runModal() == .OK, let selected = panel.url else { return nil }
 
-        guard Self.hasCachedArchiveParts(selected) else {
-            actionMessage = "That folder does not contain Forza Horizon 6 archive parts or resumable partial files. Choose the moved job cache folder; its files were left untouched."
-            return
+        guard let folderValues = try? selected.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              folderValues.isDirectory == true, folderValues.isSymbolicLink != true else {
+            actionMessage = "Choose a regular Forza Horizon 6 cache folder. The selected files were left untouched."
+            return nil
         }
-        guard selected.standardizedFileURL.path == Self.workspaceURL(
-            installFolder: job.installFolder, jobID: job.id
-        ).standardizedFileURL.path else {
-            actionMessage = "Move the cache to the selected folder .game-installer-jobs/\(job.id), then choose it again. The selected files were not changed."
-            return
+        guard let cacheFolder = Self.cachedArchiveFolder(in: selected, preferredJobID: job.id) else {
+            actionMessage = "No Forza Horizon 6 archive parts were found in that folder. If you selected .game-installer-jobs, choose the UUID subfolder that contains the archive files. The selected files were left untouched."
+            return nil
         }
         do {
             let targetVolume = try URL(fileURLWithPath: job.installFolder, isDirectory: true)
                 .resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
-            let cacheVolume = try selected.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            let cacheVolume = try cacheFolder.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
             guard let targetVolume, let cacheVolume, targetVolume == cacheVolume else {
-                actionMessage = "Choose the cache folder on the same mounted volume as the Forza Horizon 6 install destination. The selected files were not changed."
-                return
+                actionMessage = "Choose a cache folder on the same mounted volume as the Forza Horizon 6 install destination. The selected files were left untouched."
+                return nil
             }
         } catch {
-            actionMessage = "Could not verify the cache folder's volume. Reconnect Storage and try again. (error.localizedDescription)"
-            return
+            actionMessage = "Could not verify the cache folder's volume. Reconnect the drive and try again. \(error.localizedDescription)"
+            return nil
         }
 
-        updateJob(job.id) {
-            $0.workspacePath = selected.standardizedFileURL.path
-            $0.status = "queued"
-            $0.message = "Verified cached archive parts on the selected volume. Queued to resume."
-            $0.done = 0
-            $0.total = 0
+        let workspace = Self.workspaceURL(installFolder: job.installFolder, jobID: job.id).standardizedFileURL
+        let source = cacheFolder.standardizedFileURL
+        if source.path != workspace.path {
+            let sourcePath = source.path.hasSuffix("/") ? source.path : source.path + "/"
+            let workspacePath = workspace.path.hasSuffix("/") ? workspace.path : workspace.path + "/"
+            guard !sourcePath.hasPrefix(workspacePath), !workspacePath.hasPrefix(sourcePath) else {
+                actionMessage = "Choose the Forza cache folder itself, not its parent or a folder inside the install workspace. The selected files were left untouched."
+                return nil
+            }
+            guard !FileManager.default.fileExists(atPath: workspace.path) else {
+                actionMessage = "The Forza job cache destination already exists. It was left untouched; choose that cache folder or clear the destination before trying again."
+                return nil
+            }
+            do {
+                try FileManager.default.createDirectory(at: workspace.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: source, to: workspace)
+            } catch {
+                actionMessage = "Could not move the Forza cache into the install folder. The cache was left in place when possible. \(error.localizedDescription)"
+                return nil
+            }
         }
-        saveQueue()
-        startNext()
+        return workspace
     }
 
     private static func hasCachedArchiveParts(_ folder: URL) -> Bool {
@@ -505,6 +544,22 @@ extension AppModel {
                   let sizeValues = try? file.resourceValues(forKeys: [.fileSizeKey]) else { return false }
             return (sizeValues.fileSize ?? 0) > 0
         }
+    }
+
+    private static func cachedArchiveFolder(in selected: URL, preferredJobID: String) -> URL? {
+        if hasCachedArchiveParts(selected) { return selected.standardizedFileURL }
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: selected, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+        ) else { return nil }
+        let candidates = entries.filter { entry in
+            guard let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true else { return false }
+            return hasCachedArchiveParts(entry)
+        }
+        if let preferred = candidates.first(where: { $0.lastPathComponent == preferredJobID }) {
+            return preferred.standardizedFileURL
+        }
+        return candidates.count == 1 ? candidates[0].standardizedFileURL : nil
     }
 
     func removeJob(_ id: String) {
