@@ -123,6 +123,8 @@ def probe(apps: list[Path] | None = None, helper: Path | None = None,
             return stop("unreviewed_build", "Highball release has not been reviewed for this installer.")
         if any(metadata.get(key) != value for key, value in expected.items()):
             return stop("unreviewed_build", "Build metadata does not match the reviewed upstream release.")
+        if app["version"] != version:
+            return stop("version_mismatch", "Highball.app and its standalone helper are different versions.")
         digest = _sha256(helper)
         if metadata.get("binary_sha256") != digest:
             return stop("hash_mismatch", "Helper bytes do not match the build manifest.")
