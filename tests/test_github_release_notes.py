@@ -1,6 +1,14 @@
 import unittest
 
-from ci.github_release_notes import release_summary
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/github_release_notes.py"
+SPEC = spec_from_file_location("github_release_notes", SCRIPT)
+release_notes = module_from_spec(SPEC)
+SPEC.loader.exec_module(release_notes)
+release_summary = release_notes.release_summary
 
 
 class ReleaseNotesTests(unittest.TestCase):
