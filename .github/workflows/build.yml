@@ -378,10 +378,13 @@ jobs:
           VERSION: ${{ needs.release_info.outputs.version }}
           COMMIT: ${{ github.sha }}
           TRIGGER: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "**Version:** $VERSION" > release-body.md
           echo "**Commit:** \`$COMMIT\`" >> release-body.md
           echo "**Trigger:** $TRIGGER" >> release-body.md
+          python3 ci/github_release_notes.py >> release-body.md
           if [[ "$WINDOWS" == true ]]; then
             printf '%s\n' '' \
               '### Windows x64 and Highball users' \
