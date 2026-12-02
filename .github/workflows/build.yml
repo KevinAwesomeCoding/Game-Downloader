@@ -356,6 +356,9 @@ jobs:
       (needs.detect_platforms.outputs.macos != 'true' || needs.build_macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout release notes generator
+        uses: actions/checkout@v4
+
       - name: Download Windows build
         if: needs.detect_platforms.outputs.windows == 'true'
         uses: actions/download-artifact@v4
