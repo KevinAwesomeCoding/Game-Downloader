@@ -118,6 +118,13 @@ class Highball:
         if not bottle or any(c in bottle for c in "\t\n\r"):
             raise ValueError("Choose a Highball bottle in Settings first.")
         report = self._readiness_report()
+        interface = report.get("interface") or {}
+        if interface.get("status") == "version_mismatch":
+            version = (interface.get("app") or {}).get("version") or "installed version"
+            raise ValueError(
+                f"Highball {version} is incompatible with the selected Game Installer helper. "
+                "Update Highball to a supported version."
+            )
         runtime = report.get("readiness") or {}
         self.home = runtime.get("home")
         selected = next((b for b in runtime.get("bottles", []) if b["name"] == bottle), None)

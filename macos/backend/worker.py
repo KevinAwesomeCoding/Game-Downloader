@@ -358,7 +358,8 @@ def install(job, cache, stop=lambda: False, notify=emit, downloader=None, state=
         step = journal["steps"].get(f"{label}:{index}", {})
         records = journal["archiveRecords"].get(label, [])
         record = records[index] if index < len(records) else {}
-        output_root = content_root(install_root) if label in {"update", "repair"} else install_root
+        legacy_output_root = content_root(install_root) if label in {"update", "repair"} else install_root
+        output_root = Path(step.get("targetRoot") or legacy_output_root)
         if (step.get("status") != "complete"
                 or record.get("source") != canonical_source(source["url"])
                 or record.get("backup") != (canonical_source(backup["url"]) if backup else "")
@@ -503,6 +504,7 @@ def install(job, cache, stop=lambda: False, notify=emit, downloader=None, state=
         journal["steps"][key] = {"status": "extracting", "process": key, "message": message,
                                  "progressBytes": 0, "totalBytes": total_bytes,
                                  "entries": entries,
+                                 "targetRoot": str(target_root),
                                  "archiveIndexes": [str(path) for path in archive_files],
                                  "volumeSet": volume_set, "updatedAt": int(time.time())}
         save_journal()
@@ -588,11 +590,19 @@ def install(job, cache, stop=lambda: False, notify=emit, downloader=None, state=
             if entries is None:
                 entries = extraction_manifest(archive, stop)
             game_root = content_root(install_root)
+            secondary_parent = staging_parent / "archives" / label
+            secondary_root = secondary_parent / str(index)
+            if secondary_parent.is_symlink() or secondary_root.is_symlink():
+                raise WorkspaceError("The secondary archive staging folder is a symbolic link; no files were written.")
+            secondary_root.mkdir(parents=True, exist_ok=True)
+            if existing.get("status") == "extracting":
+                remove_manifest_outputs(secondary_root, existing.get("entries", []))
             extract_step(key, label, [archive], entries,
                          "Extracting and applying the game update…" if label == "update"
                          else "Extracting and applying the catalog repair…",
-                         target_root=game_root,
+                         target_root=secondary_root,
                          overwrite=True)
+            merge_repair(secondary_root, game_root, stop)
     root = content_root(install_root)
     checkpoint(stop)
     check_workspace(workspace_job, required_free=1)

@@ -635,7 +635,7 @@ class ArchiveTests(TemporaryTest):
         archive = self.root / "fixture.rar"
         archive.write_bytes(b"Rar!\x1a\x07\x00fixture")
         listing = "Path = Game.exe\nSize = 3\nAttributes = A -rw-r--r--\n"
-        def tool(command, stop):
+        def tool(command, stop, progress=lambda *_: None):
             if command[1] == "l":
                 return listing
             destination = Path(next(arg[2:] for arg in command if arg.startswith("-o")))
@@ -644,7 +644,7 @@ class ArchiveTests(TemporaryTest):
         with patch("archives.find_tool", side_effect=lambda name: "/fixture/" + name), patch("archives.run_tool", side_effect=tool):
             extract(archive, self.root / "rar-out")
         self.assertEqual((self.root / "rar-out/Game.exe").read_bytes(), b"exe")
-        def omit_extracted_file(command, stop):
+        def omit_extracted_file(command, stop, progress=lambda *_: None):
             return listing if command[1] == "l" else ""
         with patch("archives.find_tool", side_effect=lambda name: "/fixture/" + name), patch("archives.run_tool", side_effect=omit_extracted_file):
             with self.assertRaisesRegex(ValueError, "did not extract completely"):
@@ -689,7 +689,7 @@ class ArchiveTests(TemporaryTest):
                 process.stderr.close()
         self.assertEqual((self.root / "Games/Process Fixture/runtime.dll").read_bytes(), b"new")
         self.assertEqual((self.root / "Games/Process Fixture/update-only.txt").read_bytes(), b"updated")
-        self.assertTrue((cache / "main.archive").exists())
+        self.assertFalse((cache / "main.archive").exists())
         self.assertTrue(cache.resolve().is_relative_to((self.root / "Games").resolve()))
         self.assertFalse((state / "fixture-process/main.archive").exists())
 
