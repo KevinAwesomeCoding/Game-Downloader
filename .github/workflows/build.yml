@@ -227,33 +227,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Onedir DLL collision smoke check failed.' }
           Compress-Archive -Path dist\GameInstaller -DestinationPath dist\GameInstaller.zip
 
-      - name: Build onefile (Windows)
-        run: >
-          pyinstaller
-          --onefile
-          --windowed
-          --uac-admin
-          --noupx
-          --version-file version_info.txt
-          --collect-all PyQt6
-          --hidden-import PyQt6.sip
-          --add-data "build/host-resolver/HostResolver;HostResolver"
-          --add-data "games.json;."
-          --add-data "bin/7z.exe;bin"
-          --add-data "bin/7z.dll;bin"
-          --runtime-hook tools/windows_dll_safety_hook.py
-          --name "GameInstaller"
-          main.py
-
-      - name: Label the single-file Windows x64 asset
+      - name: Package the Windows launcher payload
         shell: pwsh
-        run: Move-Item dist\GameInstaller.exe dist\GameInstaller-windows-x64.exe
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          $payload = Join-Path (Resolve-Path build).Path 'launcher-payload.zip'
+          if (Test-Path $payload) { Remove-Item -LiteralPath $payload }
+          Compress-Archive -Path 'dist/GameInstaller/*' -DestinationPath $payload -CompressionLevel Optimal
+          $manifest = Join-Path (Resolve-Path build).Path 'launcher.manifest'
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="requireAdministrator" uiAccess="false" /></requestedPrivileges></security></trustInfo></assembly>
+          '@ | Set-Content -LiteralPath $manifest -Encoding utf8
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $launcherSource = (Resolve-Path 'ci\windows_launcher.cs').Path
+          & $csc /nologo /target:winexe /optimize+ '/win32icon:assets/icons/game-installer.ico' '/reference:System.Windows.Forms.dll' '/reference:System.Drawing.dll' '/reference:System.IO.Compression.dll' '/reference:System.IO.Compression.FileSystem.dll' "/win32manifest:$manifest" "/resource:$payload,app.zip" '/out:dist\GameInstaller-windows-x64.exe' $launcherSource
+          if ($LASTEXITCODE -ne 0) { throw 'Windows launcher build failed.' }
 
-      - name: Check the single-file Windows DLL collision
+      - name: Check the single-file Windows launcher DLL collision
         shell: pwsh
         run: |
           python tools/check_windows_dll_safety.py build\dll-collision-fixture\winmm.dll dist\GameInstaller-windows-x64.exe
-          if ($LASTEXITCODE -ne 0) { throw 'Single-file DLL collision smoke check failed.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Single-file launcher DLL collision check failed.' }
 
       - name: Check the packaged Windows browsers
         shell: pwsh

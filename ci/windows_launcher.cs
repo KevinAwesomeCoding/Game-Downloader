@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -44,6 +45,71 @@ internal static class Launcher
         }
     }
 
+    private static bool IsCacheDirectory(string name)
+    {
+        if (name.Length != 16) return false;
+        foreach (char character in name) {
+            if (!((character >= '0' && character <= '9') ||
+                  (character >= 'a' && character <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    private static HashSet<string> ActiveCacheDirectories(string root, out bool complete)
+    {
+        var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        complete = true;
+        string prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar,
+            Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        foreach (Process process in Process.GetProcesses()) {
+            try {
+                if (!String.Equals(process.ProcessName, "GameInstaller",
+                        StringComparison.OrdinalIgnoreCase)) continue;
+                string executable = process.MainModule.FileName;
+                if (String.IsNullOrEmpty(executable)) continue;
+                executable = Path.GetFullPath(executable);
+                if (!executable.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                string directory = Path.GetDirectoryName(executable);
+                if (directory != null && String.Equals(Path.GetDirectoryName(directory),
+                        prefix.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                    active.Add(directory);
+            } catch (Exception) {
+                // If a running installer cannot be inspected, skip pruning so
+                // its loaded cache files are never partially removed.
+                complete = false;
+            } finally {
+                process.Dispose();
+            }
+        }
+        return active;
+    }
+
+    private static void PruneCache(string root, string currentTarget)
+    {
+        bool processListComplete;
+        HashSet<string> active = ActiveCacheDirectories(root, out processListComplete);
+        if (!processListComplete) return;
+        string current = Path.GetFullPath(currentTarget);
+        string[] directories;
+        try { directories = Directory.GetDirectories(root); }
+        catch (IOException) { return; }
+        catch (UnauthorizedAccessException) { return; }
+        foreach (string directory in directories) {
+            try {
+                string name = Path.GetFileName(directory);
+                if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0 ||
+                    !IsCacheDirectory(name) ||
+                    String.Equals(Path.GetFullPath(directory), current, StringComparison.OrdinalIgnoreCase) ||
+                    active.Contains(Path.GetFullPath(directory))) continue;
+                Directory.Delete(directory, true);
+            } catch (IOException) {
+                // A locked or partially inaccessible entry is retried next launch.
+            } catch (UnauthorizedAccessException) {
+                // Do not prevent the current build from starting.
+            }
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -64,7 +130,9 @@ internal static class Launcher
                 key = BitConverter.ToString(sha.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
             string target = Path.Combine(root, key.Substring(0, 16));
             string exe = Path.Combine(target, "GameInstaller.exe");
-            using (var mutex = new Mutex(false, "Local\\GameInstallerCache-" + key)) {
+            // A shared mutex serializes extraction and pruning across different
+            // packaged builds, whose cache keys are intentionally different.
+            using (var mutex = new Mutex(false, "Local\\GameInstallerCache")) {
                 bool locked = false;
                 try {
                     try { locked = mutex.WaitOne(TimeSpan.FromMinutes(5)); }
@@ -83,6 +151,11 @@ internal static class Launcher
                             Directory.Move(temp, target);
                         } finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
                     }
+                    // Each launcher package has a new hash directory. Keep the
+                    // one we are about to run and any older build still in use;
+                    // stale and abandoned package copies are removed here.
+                    try { PruneCache(root, target); }
+                    catch (Exception) { /* Cache cleanup must never block startup. */ }
                 } finally { if (locked) mutex.ReleaseMutex(); }
             }
             var info = new ProcessStartInfo(exe);
