@@ -53,6 +53,7 @@ from update_support import (UpdateNoticeState, UpdateRelease, compatible_release
                             release_change_history, windows_update_script)
 from search_support import matches_game_search
 from macos.backend.itch_login import sign_in as itch_sign_in
+from macos.backend.mortuary_coop import configure_mortuary_role
 from desktop_profile import desktop_profile
 from gdk_support import find_gdk_helper, run_gdk_helper, registered_gdk_app
 try:
@@ -6801,6 +6802,8 @@ class MainWindow(QMainWindow):
         root = os.path.abspath(os.path.join(default_game_directory(), game.safe_folder_name))
         choice = load_prefs().get("owned_game_executables", {}).get(game.safe_folder_name)
         path = os.path.abspath(os.path.join(root, choice)) if choice else game_launch_executable(root, game)
+        if game.id == 'the-mortuary-assistant':
+            path = game_launch_executable(root, game)
         helper = find_gdk_helper(root, path)
         if helper:
             self._start_gdk_game(game, helper)
@@ -6813,8 +6816,20 @@ class MainWindow(QMainWindow):
             path = self._choose_owned_executable(game)
         if path:
             try:
+                if game.id == 'the-mortuary-assistant':
+                    dialog = QMessageBox(self)
+                    dialog.setWindowTitle('Mortuary Coop')
+                    dialog.setText('How would you like to play?')
+                    host = dialog.addButton('Host', QMessageBox.ButtonRole.AcceptRole)
+                    join = dialog.addButton('Join', QMessageBox.ButtonRole.ActionRole)
+                    dialog.addButton(QMessageBox.StandardButton.Cancel)
+                    dialog.exec()
+                    selected = dialog.clickedButton()
+                    if selected not in (host, join):
+                        return
+                    configure_mortuary_role(root, 'Host' if selected == host else 'Client')
                 subprocess.Popen([path], cwd=os.path.dirname(path))
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "Could not launch game", str(exc))
 
     def _start_gdk_game(self, game, helper):

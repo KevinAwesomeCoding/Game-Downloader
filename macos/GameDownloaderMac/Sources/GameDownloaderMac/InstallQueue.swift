@@ -594,6 +594,23 @@ extension AppModel {
     }
 
     func playOwnedGame(_ installation: OwnedGameInstallation) {
+        guard operationSession == nil, !operationBusy else {
+            actionMessage = "Another Highball action is still running."; return
+        }
+        var coopRole: String? = nil
+        if installation.game.id == "the-mortuary-assistant" {
+            let alert = NSAlert()
+            alert.messageText = "Mortuary Coop"
+            alert.informativeText = "How would you like to play?"
+            alert.addButton(withTitle: "Host")
+            alert.addButton(withTitle: "Join")
+            alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: coopRole = "Host"
+            case .alertSecondButtonReturn: coopRole = "Client"
+            default: return
+            }
+        }
         var job = installation.job
         if job == nil {
             var discovered = InstallJob(id: UUID().uuidString, game: installation.game, installFolder: installFolder)
@@ -638,18 +655,21 @@ extension AppModel {
             actionMessage = "Could not prepare the Highball game entry: \(error.localizedDescription)"
             return
         }
-        if job.registered || !(job.game.steamAppId ?? "").isEmpty {
+        if let coopRole {
+            runHighball(job, launch: true, coopRole: coopRole)
+        } else if job.registered || !(job.game.steamAppId ?? "").isEmpty {
             runHighball(job, launch: true)
         } else {
             runHighball(job)
         }
     }
 
-    func runHighball(_ job: InstallJob, manualExecutable: String? = nil, launch: Bool = false) {
+    func runHighball(_ job: InstallJob, manualExecutable: String? = nil, launch: Bool = false, coopRole: String? = nil) {
         guard operationSession == nil else { actionMessage = "Another Highball action is still running."; return }
         var args = [launch ? "launch" : "register", "--job", Self.supportFolder.appending(path: "\(job.id).json").path,
                     "--bottle", job.targetBottle ?? selectedBottle]
         if let executable = manualExecutable { args += ["--manual", "--executable", executable] }
+        if let coopRole { args += ["--coop-role", coopRole] }
         beginOperation(args, jobID: job.id, bottle: job.targetBottle ?? selectedBottle)
     }
 

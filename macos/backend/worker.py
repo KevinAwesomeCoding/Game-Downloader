@@ -19,6 +19,7 @@ from downloads import (Downloader, Stopped, atomic_json, checkpoint, download_ho
                        canonical_source, fetch_with_backup, fetch_with_retry, parts, sha256)
 from host_resolver_client import provider_for, resolve_source
 from highball import Highball
+from mortuary_coop import configure_mortuary_role
 from itch_login import sign_in, token_destination
 from storage_workspace import (MIN_INSTALL_FREE_BYTES, WorkspaceError,
                                check_workspace, expected_workspace,
@@ -699,6 +700,7 @@ def main():
     parser.add_argument("--uri")
     parser.add_argument("--recipe", action="append", default=[])
     parser.add_argument("--executable")
+    parser.add_argument("--coop-role", choices=["Host", "Client"])
     parser.add_argument("--manual", action="store_true")
     parser.add_argument("--registered", action="store_true")
     parser.add_argument("--itch-client-id")
@@ -782,6 +784,31 @@ def main():
             emit("crewlinkInstalled", f"BetterCrewLink was installed and its Highball entry was verified in {receipt['registration']['bottle']}: {executable}. Launch the game and BetterCrewLink to check detection and voice.")
             return 0
         if args.action == "launch":
+            if args.coop_role:
+                if receipt.get("gameID") != "the-mortuary-assistant":
+                    raise ValueError("The co-op role option is only available for The Mortuary Assistant.")
+                root = Path(receipt["installPath"]).resolve(strict=True)
+                executables = [p for p in root.rglob("*") if p.name.casefold() == "the mortuary assistant.exe"
+                               and p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(root)]
+                if len(executables) != 1:
+                    raise ValueError("Could not find exactly one The Mortuary Assistant.exe in the game folder.")
+                executable = str(executables[0].relative_to(root))
+                registration = receipt.get("registration") or {}
+                if registration.get("complete") and registration.get("executable") != executable:
+                    raise ValueError("The existing Highball entry points to a different executable. Change it to The Mortuary Assistant.exe first.")
+                if not registration.get("complete"):
+                    try:
+                        highball.register(receipt, args.bottle, executable=executable)
+                    finally:
+                        atomic_json(path, receipt)
+                configure_mortuary_role(root, args.coop_role)
+                result = highball.launch(receipt, lambda message: emit("running", message))
+                atomic_json(path, receipt)
+                if result.get("steamStarted"):
+                    emit("steamStarted", "Windows Steam opened. Sign in, then click Play again.", **result)
+                else:
+                    emit("launchRequested", "Co-op role set. Launch requested through Highball; game startup is not yet verified. Log: " + result["logPath"], **result)
+                return 0
             result = highball.launch_steam_game(
                 receipt, job["game"].get("steamAppId"),
                 (receipt.get("registration") or {}).get("bottle") or args.bottle,
