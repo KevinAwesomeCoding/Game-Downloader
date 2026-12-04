@@ -36,7 +36,12 @@ class RelayClient:
         request = urllib.request.Request(
             self.base_url + path,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Cache-Control": "no-store"},
+            headers={
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+                # Cloudflare blocks urllib's default User-Agent on workers.dev.
+                "User-Agent": "GameInstaller-RemoteDiagnostics/1.0",
+            },
             method="POST",
         )
         if supporter:

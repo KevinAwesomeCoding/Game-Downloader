@@ -25,8 +25,10 @@ in SQLite-backed storage. This single-object design keeps the prototype simple
 and centralizes code-claim limits; it can be sharded by device later if usage
 grows. The Windows app uses outbound HTTPS requests and two-second polling. It
 does not open an inbound port, rely on WebSockets, or need router changes.
-Polling repeats unacknowledged prompts, and approval/report operations can be
-retried after a connection interruption.
+It sends a descriptive application `User-Agent` because Cloudflare's Browser
+Integrity Check blocks urllib's default identity on `workers.dev`. Polling
+repeats unacknowledged prompts, and approval/report operations can be retried
+after a connection interruption.
 
 The hosted implementation provides:
 

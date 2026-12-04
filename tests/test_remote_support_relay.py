@@ -2,6 +2,7 @@ import threading
 import secrets
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from remote_support.client import RelayClient
 from remote_support.relay import RelayState, make_handler
@@ -91,6 +92,18 @@ class RemoteSupportRelayTests(unittest.TestCase):
     def test_remote_url_requires_https(self):
         with self.assertRaisesRegex(ValueError, "HTTPS"):
             RelayClient("http://example.com")
+
+    def test_client_sends_descriptive_user_agent_for_workers_dev(self):
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def read(self): return b"{}"
+
+        with patch("remote_support.client.urllib.request.urlopen", return_value=Response()) as urlopen:
+            self.device.post("/test", {})
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("User-agent"), "GameInstaller-RemoteDiagnostics/1.0")
 
     def test_mcp_exposes_only_fixed_diagnostics_tools(self):
         response = self.supporter.mcp_list_tools()
