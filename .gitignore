@@ -2,6 +2,7 @@
 downloads/
 .DS_Store
 __pycache__/
+node_modules/
 *.pyc
 dist/
 build/

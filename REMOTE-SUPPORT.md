@@ -83,6 +83,25 @@ read-only query, approved PowerShell, and input adapters. The assistance UI is
 optional; the existing macOS app remains unchanged, and this mode is not
 available on macOS.
 
+Approved PowerShell commands now run through the published WinReach MCP server
+as a private local stdio child process. The remote Codex MCP connection still
+terminates at Game Installer's Worker; WinReach does not open an HTTP listener
+or Cloudflare tunnel. The helper starts WinReach only after the local owner
+approves the exact command, then reviews and can keep the output private. The
+Windows packaging pipeline bundles Node.js 24 and the pinned `winreach-mcp`
+`0.2.1` runtime, so recipients do not need Node.js installed. The bundled
+runtime is Node.js 24 or newer. Its MIT license
+is included at `remote_support/winreach/LICENSE`.
+
+The bridge deliberately leaves WinReach screenshots, input, file transfer, and
+its audit file disabled. Game Installer continues to provide its own selected
+window screenshot and owner-pausable input, with per-request local approvals.
+The WinReach runtime's general PowerShell tool is reachable only through the
+owner-approved Game Installer path; it is not exposed as a second public MCP
+endpoint. Its audit log remains off, and command/output content is not saved by
+this bridge. See `remote_support/winreach/README.md` for update and packaging
+notes.
+
 ## State and real-computer verification
 
 The Cloudflare Worker assistance implementation is deployed at

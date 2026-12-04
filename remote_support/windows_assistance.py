@@ -1,8 +1,8 @@
 """Windows operations for owner-approved remote assistance.
 
 Screen capture, input, diagnostics, and commands are called only after the
-visible Qt session UI has approved the request. Commands run as the signed-in
-user, without elevation, with bounded runtime and returned output.
+visible Qt session UI has approved the request. Commands run with the current
+Game Installer process token, with bounded runtime and returned output.
 """
 
 from __future__ import annotations

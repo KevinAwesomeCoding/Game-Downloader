@@ -60,6 +60,7 @@ from support_diagnostics import build_report as build_support_report, format_rep
 from gdk_support import find_gdk_helper, run_gdk_helper, registered_gdk_app
 from remote_support.client import RelayClient, RelayConnectionError, RelayHTTPError
 from remote_support import windows_assistance
+from remote_support.winreach import WinReachMcpClient
 from queue import Empty, Queue
 try:
     from PyQt6.QtCore import (
@@ -6040,9 +6041,10 @@ class CommandApprovalDialog(QDialog):
 class RemoteCommandWorker(QThread):
     completed = pyqtSignal(object)
 
-    def __init__(self, command):
+    def __init__(self, command, winreach_client=None):
         super().__init__()
         self.command = command
+        self.winreach_client = winreach_client
         self.cancel_event = threading.Event()
 
     def cancel(self):
@@ -6050,7 +6052,10 @@ class RemoteCommandWorker(QThread):
 
     def run(self):
         try:
-            result = windows_assistance.run_approved_command(self.command, cancel_event=self.cancel_event)
+            if self.winreach_client is not None:
+                result = self.winreach_client.run_approved_command(self.command, cancel_event=self.cancel_event)
+            else:
+                result = windows_assistance.run_approved_command(self.command, cancel_event=self.cancel_event)
         except Exception as exc:
             result = {"error": str(exc)[:300]}
         self.completed.emit(result)
@@ -6104,6 +6109,9 @@ class RemoteAssistanceWorker(QThread):
     def __init__(self, client, game):
         super().__init__()
         self.client, self.game = client, game
+        # WinReach runs privately over stdio only. The Worker remains the sole
+        # remote MCP endpoint and the local command dialog stays in front of it.
+        self.winreach_client = WinReachMcpClient()
         self._stop = threading.Event()
         self._control_paused = threading.Event(); self._control_paused.set()
         self._decisions = Queue()
@@ -6242,6 +6250,7 @@ class RemoteAssistanceWorker(QThread):
                 elif pairing_code: self.client.cancel_pairing(pairing_code)
             except Exception:
                 if not failure: failure = "The relay did not confirm session cleanup."
+            self.winreach_client.close()
             if failure: self.error.emit(failure)
             elif self.device_token: self.status_changed.emit("Disconnected. The device session credential was revoked.")
             else: self.status_changed.emit("Disconnected. No assistance session was created.")
@@ -6351,7 +6360,10 @@ class RemoteAssistanceDialog(QDialog):
                     self.worker.respond({"result": {"error": "Another command is still running"}})
                     return
                 self.command_status.setText("Running owner-approved PowerShell command… Disconnect to stop it.")
-                self.command_thread = RemoteCommandWorker(task.get("command", ""))
+                self.command_thread = RemoteCommandWorker(
+                    task.get("command", ""),
+                    winreach_client=self.worker.winreach_client if self.worker else None,
+                )
                 self.command_thread.completed.connect(self._command_finished)
                 self.command_thread.start()
                 self.stop_command_button.setEnabled(True)

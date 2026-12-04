@@ -1,0 +1,13 @@
+{
+  "name": "game-installer-winreach-runtime",
+  "private": true,
+  "description": "Pinned local WinReach MCP runtime used behind Game Installer's on-device approval UI.",
+  "dependencies": {
+    "winreach-mcp": "0.2.1"
+  },
+  "overrides": {
+    "winreach-mcp": {
+      "zod": "4.6.6"
+    }
+  }
+}

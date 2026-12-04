@@ -22,6 +22,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Python 3.11 is required.' }
 if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed.' }
 & $python @pythonArgs -m pip install -r requirements.txt 'pyinstaller>=6.10.0'
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
+$nodeCommand = Get-Command node -ErrorAction SilentlyContinue
+if (-not $nodeCommand) { throw 'Node.js 24 or newer is required to package the WinReach MCP runtime.' }
+$nodeMajor = (& $nodeCommand.Source --version).Trim().TrimStart('v').Split('.')[0]
+if ([int]$nodeMajor -lt 24) { throw 'Node.js 24 or newer is required to package the WinReach MCP runtime.' }
+& npm ci --prefix remote_support/winreach --omit=dev --ignore-scripts --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { throw 'Installing the pinned WinReach MCP runtime failed.' }
+New-Item -ItemType Directory -Force build/winreach | Out-Null
+Copy-Item -LiteralPath $nodeCommand.Source -Destination build/winreach/node.exe -Force
 & $python @pythonArgs -m unittest discover -s tests -v
 if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed.' }
 & $python @pythonArgs tools/build_host_helper.py
@@ -46,6 +54,8 @@ Set-Content main.py -Value $main -Encoding utf8 -NoNewline
 
 $common = @('--windowed', '--uac-admin', '--noupx', '--icon', 'assets/icons/game-installer.ico', '--version-file', 'version_info.txt',
     '--hidden-import', 'PyQt6.sip',
+    '--add-binary', 'build/winreach/node.exe;WinReach',
+    '--add-data', 'remote_support/winreach/node_modules;WinReach/node_modules',
     '--add-data', 'build/host-resolver/HostResolver;HostResolver',
     '--add-data', 'games.json;.', '--add-data', 'assets/fonts;assets/fonts', '--add-data', 'bin/7z.exe;bin', '--add-data', 'bin/7z.dll;bin',
     '--runtime-hook', 'tools/windows_dll_safety_hook.py', '--name', 'GameInstaller')

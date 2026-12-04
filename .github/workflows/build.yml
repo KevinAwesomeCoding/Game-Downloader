@@ -168,6 +168,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node.js for WinReach
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -179,6 +184,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install "pyinstaller>=6.0"
+
+      - name: Install pinned WinReach runtime
+        shell: pwsh
+        run: |
+          npm ci --prefix remote_support/winreach --omit=dev --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Installing the pinned WinReach MCP runtime failed.' }
+          New-Item -ItemType Directory -Force build/winreach | Out-Null
+          Copy-Item -LiteralPath (Get-Command node).Source -Destination build/winreach/node.exe -Force
 
       - name: Check updater release selection and download safety
         run: python -m unittest discover -s tests -v
@@ -228,6 +241,8 @@ jobs:
           --version-file version_info.txt
           --collect-all PyQt6
           --hidden-import PyQt6.sip
+          --add-binary "build/winreach/node.exe;WinReach"
+          --add-data "remote_support/winreach/node_modules;WinReach/node_modules"
           --contents-directory .
           --runtime-hook tools/windows_dll_safety_hook.py
           --add-data "build/host-resolver/HostResolver;HostResolver"
