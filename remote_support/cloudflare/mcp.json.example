@@ -9,7 +9,7 @@
           "auth": {
             "type": "oauth",
             "client": { "mode": "cimd" },
-            "baseScopes": ["game-support:diagnostics"]
+            "baseScopes": ["game-support:diagnostics", "game-support:remote-assist"]
           }
         }
       }

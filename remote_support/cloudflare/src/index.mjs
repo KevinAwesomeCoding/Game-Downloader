@@ -3,6 +3,8 @@ const SESSION_TTL_MS = 60 * 60 * 1000;
 const REPORT_TTL_MS = 10 * 60 * 1000;
 const MAX_REPORT_BYTES = 512 * 1024;
 const MAX_HTTP_BODY_BYTES = MAX_REPORT_BYTES + 16 * 1024;
+const MAX_ASSISTANCE_RESULT_BYTES = 420 * 1024;
+const ASSISTANCE_TTL_MS = 60 * 1000;
 const MCP_VERSION = "2025-06-18";
 
 const TOOLS = [
@@ -11,6 +13,13 @@ const TOOLS = [
   { name: "request_diagnostics", description: "Ask the device owner to approve a report for the locally selected game.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
   { name: "get_diagnostics", description: "Check a request or retrieve its one-time report after local approval.", inputSchema: { type: "object", properties: { request_id: { type: "string" } }, required: ["request_id"] } },
   { name: "end_diagnostics_session", description: "End one of this supporter's active diagnostic sessions.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
+  { name: "list_remote_windows", description: "Request a one-time list of visible windows from a separately approved remote-assistance session.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
+  { name: "capture_remote_screen", description: "Request one screenshot after the device owner enabled screen sharing. Supply a visible window id from list_remote_windows, or omit for the primary screen.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, window_id: { type: "string", pattern: "^[0-9]{1,20}$" } }, required: ["device_id"] } },
+  { name: "run_remote_diagnostic", description: "Request one fixed, read-only diagnostic operation. The device owner reviews every request; arbitrary commands are not accepted.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, operation: { type: "string", enum: ["system_summary", "visible_windows", "running_processes"] } }, required: ["device_id", "operation"] } },
+  { name: "send_remote_input", description: "Send one bounded mouse or keyboard action while the owner has explicitly enabled interactive control. Actions stop immediately when the owner pauses or disconnects.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, action: { type: "string", enum: ["click", "move", "scroll", "key", "text"] }, x: { type: "integer", minimum: 0, maximum: 10000 }, y: { type: "integer", minimum: 0, maximum: 10000 }, delta: { type: "integer", minimum: -1200, maximum: 1200 }, key: { type: "string", enum: ["ENTER", "ESC", "TAB", "SPACE", "BACKSPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END", "CTRL+L", "CTRL+C", "CTRL+V"] }, text: { type: "string", maxLength: 200 } }, required: ["device_id", "action"] } },
+  { name: "get_remote_assistance_result", description: "Check or retrieve a one-time assistance action result; results expire after one minute.", inputSchema: { type: "object", properties: { request_id: { type: "string" } }, required: ["request_id"] } },
+  { name: "pause_remote_control", description: "Pause remote mouse and keyboard input on an active assistance session. The device owner can also pause locally at any time.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
+  { name: "end_remote_assistance", description: "End this supporter's remote-assistance session and revoke its device credential.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
 ];
 
 class HttpError extends Error {
@@ -94,19 +103,18 @@ async function verifySupporter(request, env) {
     valid = await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, key, fromB64url(parts[2]), encoder.encode(`${parts[0]}.${parts[1]}`));
   } catch { valid = false; }
   const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  const requiredScope = env.OAUTH_SCOPE || "game-support:diagnostics";
   const scopes = typeof claims.scope === "string" ? claims.scope.split(/\s+/) : [];
   const now = Math.floor(nowMs(env) / 1000);
   if (!valid || claims.iss !== env.OAUTH_ISSUER || !audience.includes(env.OAUTH_AUDIENCE) ||
       !claims.sub || !Number.isFinite(claims.exp) || claims.exp <= now || (claims.nbf && claims.nbf > now) ||
-      !scopes.includes(requiredScope) ||
+      !scopes.some((scope) => ["game-support:diagnostics", "game-support:remote-assist"].includes(scope)) ||
       (env.OAUTH_ALLOWED_SUB && claims.sub !== env.OAUTH_ALLOWED_SUB)) {
     throw new HttpError(401, "Access token is invalid for this support service");
   }
   const displayName = typeof claims.email === "string" && claims.email_verified === true
     ? claims.email.slice(0, 120)
     : (typeof claims.preferred_username === "string" ? claims.preferred_username.slice(0, 120) : `Supporter (${claims.sub.slice(0, 100)})`);
-  return { sub: claims.sub, displayName };
+  return { sub: claims.sub, displayName, scopes };
 }
 
 export default {
@@ -141,6 +149,9 @@ export class SupportBroker {
         case "/v1/device/diagnostics-decision": return json(await this.diagnosticsDecision(body));
         case "/v1/device/report": return json(await this.publishReport(body));
         case "/v1/device/end": return json(await this.endDeviceSession(body));
+        case "/v1/device/assistance-decision": return json(await this.assistanceDecision(body));
+        case "/v1/device/assistance-result": return json(await this.publishAssistanceResult(body));
+        case "/v1/device/assistance-pause": return json(await this.pauseAssistanceDevice(body));
         default: throw new HttpError(404, "Route not found");
       }
     } catch (error) {
@@ -154,7 +165,7 @@ export class SupportBroker {
     return json({
       resource,
       authorization_servers: [this.env.OAUTH_ISSUER],
-      scopes_supported: [this.env.OAUTH_SCOPE || "openid profile email game-support:diagnostics"],
+      scopes_supported: ["game-support:diagnostics", "game-support:remote-assist"],
       resource_documentation: this.env.MCP_RESOURCE_DOCUMENTATION || resource,
     });
   }
@@ -177,14 +188,23 @@ export class SupportBroker {
     const id = message.id ?? null;
     if (message.method === "notifications/initialized") return new Response(null, { status: 202, headers: { "Cache-Control": "no-store" } });
     if (message.method === "initialize") {
-      return json({ jsonrpc: "2.0", id, result: { protocolVersion: MCP_VERSION, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "game-installer-remote-diagnostics", version: "1.0.0" } } });
+      return json({ jsonrpc: "2.0", id, result: { protocolVersion: MCP_VERSION, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "game-installer-support", version: "1.1.0" } } });
     }
-    if (message.method === "tools/list") return json({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+    if (message.method === "tools/list") {
+      const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "send_remote_input", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
+      const hasDiagnostics = supporter.scopes.includes("game-support:diagnostics");
+      const hasAssistance = supporter.scopes.includes("game-support:remote-assist");
+      const tools = TOOLS.filter((tool) => tool.name === "pair_device" || tool.name === "list_devices" ||
+        (assistanceTools.has(tool.name) ? hasAssistance : hasDiagnostics));
+      return json({ jsonrpc: "2.0", id, result: { tools } });
+    }
     if (message.method !== "tools/call") return json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {
       const params = message.params || {};
       const result = await this.callTool(supporter, params.name, params.arguments || {});
-      return json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result } });
+      const content = result?.__mcp_content || [{ type: "text", text: JSON.stringify(result) }];
+      const structuredContent = result?.__mcp_content ? result.structuredContent : result;
+      return json({ jsonrpc: "2.0", id, result: { content, structuredContent } });
     } catch (error) {
       if (error instanceof HttpError) return json({ jsonrpc: "2.0", id, error: { code: error.status === 429 ? -32029 : -32000, message: error.message } });
       return json({ jsonrpc: "2.0", id, error: { code: -32603, message: "Support tool failed" } });
@@ -192,12 +212,23 @@ export class SupportBroker {
   }
 
   async callTool(supporter, name, args) {
+    const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "send_remote_input", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
+    const requiredScope = assistanceTools.has(name) ? "game-support:remote-assist" : "game-support:diagnostics";
+    const pairingOrListing = name === "pair_device" || name === "list_devices";
+    if (pairingOrListing ? !supporter.scopes.some((scope) => ["game-support:diagnostics", "game-support:remote-assist"].includes(scope)) : !supporter.scopes.includes(requiredScope)) throw new HttpError(403, `The ${requiredScope} permission is required`);
     switch (name) {
       case "pair_device": return this.claimPairing(supporter, args.pairing_code);
       case "list_devices": return { devices: await this.listDevices(supporter) };
       case "request_diagnostics": return this.requestDiagnostics(supporter, args.device_id);
       case "get_diagnostics": return this.getDiagnostics(supporter, args.request_id);
-      case "end_diagnostics_session": return this.endSupporterSession(supporter, args.device_id);
+      case "end_diagnostics_session": return this.endSupporterSession(supporter, args.device_id, "diagnostics");
+      case "list_remote_windows": return this.createAssistanceTask(supporter, args.device_id, { type: "windows" });
+      case "capture_remote_screen": return this.createAssistanceTask(supporter, args.device_id, { type: "screenshot", window_id: args.window_id || "" });
+      case "run_remote_diagnostic": return this.createAssistanceTask(supporter, args.device_id, { type: "diagnostic", operation: args.operation });
+      case "send_remote_input": return this.createAssistanceTask(supporter, args.device_id, { type: "input", action: args.action, x: args.x, y: args.y, delta: args.delta, key: args.key, text: args.text });
+      case "get_remote_assistance_result": return this.getAssistanceResult(supporter, args.request_id);
+      case "pause_remote_control": return this.pauseRemoteControl(supporter, args.device_id);
+      case "end_remote_assistance": return this.endSupporterSession(supporter, args.device_id, "assistance");
       default: throw new HttpError(400, "Unknown support tool");
     }
   }
@@ -222,13 +253,14 @@ export class SupportBroker {
     await this.takeRate(`pair-start:${ipKey}`, 5, 10 * 60_000);
     const gameId = String(body.game_id || "").trim().slice(0, 120);
     const gameName = String(body.game_name || "").trim().slice(0, 160);
+    const sessionMode = body.session_mode === "assistance" ? "assistance" : "diagnostics";
     if (!gameId || !gameName) throw new HttpError(400, "Select a game before starting support");
     const deviceId = crypto.randomUUID();
     const code = randomToken(12);
     const codeHash = await sha256(code);
     const now = this.now();
     await this.storage.put(`device:${deviceId}`, {
-      device_id: deviceId, game_id: gameId, game_name: gameName, status: "pairing",
+      device_id: deviceId, game_id: gameId, game_name: gameName, session_mode: sessionMode, grants: { screen: false, commands: false, control: false }, control_paused: true, status: "pairing",
       pair_hash: codeHash, pair_expires_at: now + PAIR_TTL_MS, pairing_request_id: null,
       token_hash: null, owner_sub: null, owner_name: null, created_at: now,
       last_seen: now, session_expires_at: null, pending_request: null,
@@ -258,6 +290,8 @@ export class SupportBroker {
     const key = `device:${index.device_id}`;
     const device = await this.storage.get(key);
     if (!device || device.status !== "pairing" || device.pair_hash !== codeHash) throw new HttpError(409, "Pairing code has already been used");
+    const pairingScope = device.session_mode === "assistance" ? "game-support:remote-assist" : "game-support:diagnostics";
+    if (!supporter.scopes.includes(pairingScope)) throw new HttpError(403, `The ${pairingScope} permission is required to pair this session`);
     device.status = "consent_pending";
     device.owner_sub = supporter.sub;
     device.owner_name = supporter.displayName;
@@ -306,9 +340,19 @@ export class SupportBroker {
     await this.storage.put(`device:${device.device_id}`, device);
     if (device.status === "consent_pending") {
       await this.scheduleAlarm(device.pair_expires_at);
-      return { event: { type: "pairing_request", request_id: device.pairing_request_id, supporter_name: device.owner_name, game_name: device.game_name } };
+        return { event: { type: "pairing_request", request_id: device.pairing_request_id, supporter_name: device.owner_name, game_name: device.game_name, session_mode: device.session_mode } };
     }
     if (device.status === "active" && device.pending_request) {
+      const task = await this.storage.get(`assistance:${device.pending_request}`);
+      if (task?.task?.type === "input" && device.control_paused && task.status === "pending") {
+        task.status = "rejected"; device.pending_request = null;
+        await this.storage.put(`assistance:${task.request_id}`, task);
+        await this.storage.put(`device:${device.device_id}`, device);
+      }
+      if (task && task.status === "pending") {
+        await this.scheduleAlarm(task.expires_at);
+        return { event: { type: "assistance_request", request_id: task.request_id, task: task.task, expires_at: task.expires_at }, control_paused: device.control_paused };
+      }
       const request = await this.storage.get(`request:${device.pending_request}`);
       if (request?.status === "pending") {
         await this.scheduleAlarm(request.expires_at);
@@ -316,7 +360,7 @@ export class SupportBroker {
       }
     }
     await this.scheduleAlarm(device.session_expires_at || device.pair_expires_at);
-    return { event: null, status: device.status };
+    return { event: null, status: device.status, control_paused: device.control_paused };
   }
 
   async pairingDecision(body) {
@@ -334,6 +378,11 @@ export class SupportBroker {
     if (device.status === "active" && device.token_hash === tokenHash) return { status: "active" };
     if (device.status !== "consent_pending") throw new HttpError(409, "Pairing request is no longer active");
     device.status = "active";
+    const grants = body.grants && typeof body.grants === "object" ? body.grants : {};
+    device.grants = device.session_mode === "assistance" ? {
+      screen: grants.screen === true, commands: grants.commands === true, control: grants.control === true,
+    } : { screen: false, commands: false, control: false };
+    device.control_paused = true;
     device.pair_hash = null;
     device.pair_expires_at = null;
     device.token_hash = tokenHash;
@@ -402,6 +451,7 @@ export class SupportBroker {
 
   async requestDiagnostics(supporter, deviceId) {
     const device = await this.ownedActiveDevice(supporter, deviceId);
+    if (device.session_mode === "assistance") throw new HttpError(403, "Diagnostics reports require a diagnostics-only session");
     await this.startRateForDevice(device);
     if (device.pending_request) {
       const previous = await this.storage.get(`request:${device.pending_request}`);
@@ -432,8 +482,9 @@ export class SupportBroker {
     return { status: request.status, report: null };
   }
 
-  async endSupporterSession(supporter, deviceId) {
+  async endSupporterSession(supporter, deviceId, expectedMode = "diagnostics") {
     const device = await this.ownedActiveDevice(supporter, deviceId);
+    if ((device.session_mode || "diagnostics") !== expectedMode) throw new HttpError(403, `This is not a ${expectedMode}-only session`);
     await this.finishDevice(device, "ended");
     return { status: "ended", device_id: device.device_id };
   }
@@ -441,8 +492,10 @@ export class SupportBroker {
   async listDevices(supporter) {
     const rows = await this.storage.list({ prefix: "device:" });
     const now = this.now();
-    return [...rows.values()].filter((d) => d.status === "active" && d.owner_sub === supporter.sub && d.session_expires_at > now)
-      .map((d) => ({ device_id: d.device_id, game_id: d.game_id, game_name: d.game_name, status: d.status }));
+    return [...rows.values()].filter((d) => d.status === "active" && d.owner_sub === supporter.sub && d.session_expires_at > now &&
+      ((d.session_mode === "assistance" && supporter.scopes.includes("game-support:remote-assist")) ||
+       ((d.session_mode || "diagnostics") === "diagnostics" && supporter.scopes.includes("game-support:diagnostics"))))
+      .map((d) => ({ device_id: d.device_id, game_id: d.game_id, game_name: d.game_name, status: d.status, session_mode: d.session_mode, grants: d.grants, control_paused: d.control_paused }));
   }
 
   async ownedActiveDevice(supporter, id) {
@@ -457,6 +510,110 @@ export class SupportBroker {
     return { status: "ended", device_id: device.device_id };
   }
 
+  async createAssistanceTask(supporter, deviceId, task) {
+    const device = await this.ownedActiveDevice(supporter, deviceId);
+    if (device.session_mode !== "assistance") throw new HttpError(403, "This is a diagnostics-only session");
+    if (device.control_paused && task.type === "input") throw new HttpError(403, "Remote control is paused on the device");
+    if (task.type === "windows" && !device.grants.screen) throw new HttpError(403, "The device owner has not enabled window sharing");
+    if (task.type === "screenshot" && !device.grants.screen) throw new HttpError(403, "The device owner has not enabled screen sharing");
+    if (task.type === "diagnostic" && (!device.grants.commands || !["system_summary", "visible_windows", "running_processes"].includes(task.operation))) throw new HttpError(403, "This diagnostic operation is not enabled for the session");
+    if (task.type === "input" && !device.grants.control) throw new HttpError(403, "The device owner has not enabled interactive control");
+    if (task.type === "screenshot" && task.window_id && !/^\d{1,20}$/.test(task.window_id)) throw new HttpError(400, "Window id is invalid");
+    if (task.type === "input" && !["click", "move", "scroll", "key", "text"].includes(task.action)) throw new HttpError(400, "Input action is not supported");
+    if (task.type === "input" && task.action === "text" && (typeof task.text !== "string" || !task.text.length || task.text.length > 200)) throw new HttpError(400, "Text input must be 1 to 200 characters");
+    if (task.type === "input" && task.action === "key" && !["ENTER", "ESC", "TAB", "SPACE", "BACKSPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END", "CTRL+L", "CTRL+C", "CTRL+V"].includes(task.key)) throw new HttpError(400, "Keyboard key is not in the supported list");
+    if (task.type === "input" && ["click", "move"].includes(task.action) && (!Number.isInteger(task.x) || !Number.isInteger(task.y) || task.x < 0 || task.y < 0 || task.x > 10000 || task.y > 10000)) throw new HttpError(400, "Mouse coordinates are invalid");
+    if (task.type === "input" && task.action === "scroll" && (!Number.isInteger(task.delta) || task.delta < -1200 || task.delta > 1200)) throw new HttpError(400, "Scroll amount is invalid");
+    if (device.pending_request) throw new HttpError(409, "Another assistance action is still pending");
+    await this.takeRate(`assist:${device.device_id}`, task.type === "input" ? 90 : 20, 60_000);
+    const now = this.now();
+    const request = { request_id: crypto.randomUUID(), device_id: device.device_id, owner_sub: supporter.sub, task, status: "pending", created_at: now, expires_at: now + ASSISTANCE_TTL_MS, result: null };
+    device.pending_request = request.request_id;
+    await this.storage.put(`device:${device.device_id}`, device);
+    await this.storage.put(`assistance:${request.request_id}`, request);
+    await this.scheduleAlarm(request.expires_at);
+    return { request_id: request.request_id, status: "awaiting_device_approval", task, expires_in_seconds: ASSISTANCE_TTL_MS / 1000 };
+  }
+
+  async assistanceDecision(body) {
+    const device = await this.deviceFromCredential(body);
+    if (device.status !== "active" || device.pending_request !== body.request_id) throw new HttpError(409, "Assistance action is no longer active");
+    const request = await this.storage.get(`assistance:${body.request_id}`);
+    if (!request || request.device_id !== device.device_id || request.expires_at <= this.now()) throw new HttpError(409, "Assistance action expired");
+    if (request.status === "approved" && body.allow) return { status: "approved", task: request.task };
+    if (request.status === "rejected" && !body.allow) return { status: "rejected" };
+    if (request.status !== "pending") throw new HttpError(409, "Assistance action expired");
+    if (!body.allow) {
+      request.status = "rejected"; device.pending_request = null;
+      await this.storage.put(`assistance:${request.request_id}`, request); await this.storage.put(`device:${device.device_id}`, device);
+      return { status: "rejected" };
+    }
+    if (request.task.type === "input" && (!device.grants.control || device.control_paused)) throw new HttpError(403, "Interactive control is not active");
+    if (["windows", "screenshot"].includes(request.task.type) && !device.grants.screen) throw new HttpError(403, "Screen sharing is not enabled");
+    if (request.task.type === "diagnostic" && !device.grants.commands) throw new HttpError(403, "Diagnostic operations are not enabled");
+    request.status = "approved";
+    await this.storage.put(`assistance:${request.request_id}`, request);
+    return { status: "approved", task: request.task };
+  }
+
+  async publishAssistanceResult(body) {
+    const serialized = JSON.stringify(body.result);
+    if (encoder.encode(serialized).byteLength > MAX_ASSISTANCE_RESULT_BYTES) throw new HttpError(413, "Assistance result exceeds the size limit");
+    const device = await this.deviceFromCredential(body);
+    const request = await this.storage.get(`assistance:${body.request_id}`);
+    if (!request || request.device_id !== device.device_id || device.status !== "active" || request.expires_at <= this.now()) throw new HttpError(403, "The device owner has not approved this assistance action");
+    const resultHash = await sha256(serialized);
+    if (request.status === "ready" && request.result_hash === resultHash) return { status: "ready" };
+    if (request.status !== "approved") throw new HttpError(403, "The device owner has not approved this assistance action");
+    request.result = body.result;
+    request.result_hash = resultHash;
+    request.status = "ready";
+    request.expires_at = this.now() + ASSISTANCE_TTL_MS;
+    if (device.pending_request === request.request_id) device.pending_request = null;
+    await this.storage.put(`assistance:${request.request_id}`, request);
+    await this.storage.put(`device:${device.device_id}`, device);
+    await this.scheduleAlarm(request.expires_at);
+    return { status: "ready" };
+  }
+
+  async getAssistanceResult(supporter, requestId) {
+    const request = await this.storage.get(`assistance:${requestId}`);
+    if (!request || request.owner_sub !== supporter.sub || request.expires_at <= this.now()) throw new HttpError(404, "Assistance result was not found or has expired");
+    if (request.status !== "ready") return { status: request.status, result: null };
+    const result = request.result;
+    request.result = null; request.status = "read";
+    await this.storage.put(`assistance:${requestId}`, request);
+    if (result && ["image/png", "image/jpeg"].includes(result.mime_type) && typeof result.data_base64 === "string") {
+      return { __mcp_content: [{ type: "image", mimeType: result.mime_type, data: result.data_base64 }], structuredContent: { status: "ready", description: result.description || "Remote screenshot" } };
+    }
+    return { status: "ready", result };
+  }
+
+  async pauseAssistanceDevice(body) {
+    const device = await this.deviceFromCredential(body);
+    if (device.status !== "active") throw new HttpError(409, "Assistance session is not active");
+    if (body.paused === false && !device.grants.control) throw new HttpError(403, "Interactive control is not enabled for this session");
+    device.control_paused = body.paused !== false;
+    await this.storage.put(`device:${device.device_id}`, device);
+    if (device.pending_request) {
+      const request = await this.storage.get(`assistance:${device.pending_request}`);
+      if (request?.task?.type === "input" && request.status === "pending") { request.status = "rejected"; await this.storage.put(`assistance:${request.request_id}`, request); device.pending_request = null; await this.storage.put(`device:${device.device_id}`, device); }
+    }
+    return { status: device.control_paused ? "paused" : "active" };
+  }
+
+  async pauseRemoteControl(supporter, deviceId) {
+    const device = await this.ownedActiveDevice(supporter, deviceId);
+    if (device.session_mode !== "assistance") throw new HttpError(403, "This is a diagnostics-only session");
+    device.control_paused = true;
+    if (device.pending_request) {
+      const request = await this.storage.get(`assistance:${device.pending_request}`);
+      if (request?.task?.type === "input" && request.status === "pending") { request.status = "rejected"; device.pending_request = null; await this.storage.put(`assistance:${request.request_id}`, request); }
+    }
+    await this.storage.put(`device:${device.device_id}`, device);
+    return { status: "paused" };
+  }
+
   async finishDevice(device, status) {
     const priorCode = device.pair_hash;
     const priorToken = device.token_hash;
@@ -465,6 +622,7 @@ export class SupportBroker {
     device.token_hash = null;
     device.pending_request = null;
     device.session_expires_at = this.now() + REPORT_TTL_MS;
+    device.control_paused = true;
     await this.storage.put(`device:${device.device_id}`, device);
     if (priorCode) await this.storage.delete(`pair:${priorCode}`);
     if (priorToken) await this.storage.delete(`credential:${priorToken}`);
@@ -474,6 +632,15 @@ export class SupportBroker {
         request.status = status === "declined" ? "rejected" : "expired";
         request.report = null;
         request.report_hash = null;
+        request.expires_at = this.now() + REPORT_TTL_MS;
+        await this.storage.put(key, request);
+      }
+    }
+    const assistance = await this.storage.list({ prefix: "assistance:" });
+    for (const [key, request] of assistance) {
+      if (request.device_id === device.device_id) {
+        request.status = status === "declined" ? "rejected" : "expired";
+        request.result = null;
         request.expires_at = this.now() + REPORT_TTL_MS;
         await this.storage.put(key, request);
       }
@@ -504,6 +671,12 @@ export class SupportBroker {
         await this.storage.delete(key);
       }
     }
+    for (const [key, request] of await this.storage.list({ prefix: "assistance:" })) {
+      if (request.expires_at <= now || ["read", "rejected", "expired"].includes(request.status)) {
+        request.result = null;
+        await this.storage.delete(key);
+      }
+    }
     for (const [key, rate] of await this.storage.list({ prefix: "rate:" })) if (rate.expires_at <= now) await this.storage.delete(key);
     const candidates = [];
     for (const [, device] of await this.storage.list({ prefix: "device:" })) {
@@ -512,6 +685,7 @@ export class SupportBroker {
       if (["ended", "expired", "declined"].includes(device.status)) candidates.push(device.session_expires_at);
     }
     for (const [, request] of await this.storage.list({ prefix: "request:" })) candidates.push(request.report_expires_at || request.expires_at);
+    for (const [, request] of await this.storage.list({ prefix: "assistance:" })) candidates.push(request.expires_at);
     for (const [, rate] of await this.storage.list({ prefix: "rate:" })) candidates.push(rate.expires_at);
     if (candidates.length) await this.state.storage.setAlarm(Math.min(...candidates));
     else await this.state.storage.deleteAlarm?.();

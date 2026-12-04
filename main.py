@@ -59,6 +59,7 @@ from desktop_profile import desktop_profile
 from support_diagnostics import build_report as build_support_report, format_report as format_support_report
 from gdk_support import find_gdk_helper, run_gdk_helper, registered_gdk_app
 from remote_support.client import RelayClient, RelayConnectionError, RelayHTTPError
+from remote_support import windows_assistance
 from queue import Empty, Queue
 try:
     from PyQt6.QtCore import (
@@ -3838,13 +3839,14 @@ class GameCard(QFrame):
     THUMB_H = 130
 
     def __init__(self, game: Game, on_click, *, installed=False, on_choose=None,
-                 on_favorite=None, is_favorite=False, on_support=None, on_remote_support=None):
+                 on_favorite=None, is_favorite=False, on_support=None, on_remote_support=None, on_remote_assist=None):
         super().__init__()
         self.game = game
         self._on_click = on_click
         self._on_choose = on_choose
         self._on_support = on_support
         self._on_remote_support = on_remote_support
+        self._on_remote_assist = on_remote_assist
         self._installed = installed
         self._accent = QColor(game.card_color or '#2dd4bf')
         self._card_hovered = False
@@ -4095,6 +4097,7 @@ class GameCard(QFrame):
             choose = menu.addAction("Choose game executable…")
             support = menu.addAction("Prepare support report…") if self._on_support else None
             remote = menu.addAction("Start remote diagnostics session…") if self._on_remote_support else None
+            assist = menu.addAction("Start Windows remote assistance…") if self._on_remote_assist else None
             selected = menu.exec(event.globalPos())
             if selected == choose:
                 self._on_choose(self.game)
@@ -4102,6 +4105,8 @@ class GameCard(QFrame):
                 self._on_support(self.game)
             elif remote is not None and selected == remote:
                 self._on_remote_support(self.game)
+            elif assist is not None and selected == assist:
+                self._on_remote_assist(self.game)
         else:
             super().contextMenuEvent(event)
 
@@ -5962,6 +5967,321 @@ class RemoteDiagnosticsDialog(QDialog):
         super().closeEvent(event)
 
 
+class AssistanceGrantDialog(QDialog):
+    """Owner-controlled, separately granted capabilities for one pairing."""
+    def __init__(self, request, game_name, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Approve remote assistance")
+        self.resize(520, 300)
+        root = QVBoxLayout(self)
+        who = request.get("supporter_name", "Your supporter")
+        root.addWidget(QLabel(
+            f"{who} wants a Windows remote-assistance session for {game_name}. "
+            "These permissions are separate from diagnostics. You can disconnect at any time."
+        ))
+        self.screen = QCheckBox("Allow window titles and one-time screenshots (only after each request approval)")
+        self.commands = QCheckBox("Allow fixed read-only diagnostics (review every request; no shell or PowerShell)")
+        self.control = QCheckBox("Allow mouse and keyboard input while this window shows Remote control active")
+        for checkbox in (self.screen, self.commands, self.control):
+            checkbox.setChecked(False)
+            root.addWidget(checkbox)
+        buttons = QHBoxLayout()
+        approve = QPushButton("Approve selected access")
+        approve.setObjectName("PrimaryButton")
+        approve.clicked.connect(self.accept)
+        deny = QPushButton("Decline")
+        deny.clicked.connect(self.reject)
+        buttons.addWidget(approve); buttons.addWidget(deny)
+        root.addLayout(buttons)
+
+    def grants(self):
+        return {"screen": self.screen.isChecked(), "commands": self.commands.isChecked(), "control": self.control.isChecked()}
+
+
+class RemoteAssistanceWorker(QThread):
+    pairing_ready = pyqtSignal(str)
+    status_changed = pyqtSignal(str)
+    pairing_requested = pyqtSignal(object)
+    action_requested = pyqtSignal(object)
+    action_approved = pyqtSignal(str, object)
+    input_active = pyqtSignal(str)
+    remote_pause = pyqtSignal()
+    error = pyqtSignal(str)
+
+    def __init__(self, client, game):
+        super().__init__()
+        self.client, self.game = client, game
+        self._stop = threading.Event()
+        self._control_paused = threading.Event(); self._control_paused.set()
+        self._decisions = Queue()
+        self._grants = {"screen": False, "commands": False, "control": False}
+        self._synced_pause = None
+
+    def respond(self, decision):
+        self._decisions.put(decision)
+
+    def stop(self):
+        self._stop.set(); self._decisions.put({"stop": True})
+
+    def set_control_paused(self, paused):
+        if paused: self._control_paused.set()
+        else: self._control_paused.clear()
+
+    def _sync_control_pause(self):
+        if not self.device_token or not self._grants.get("control"):
+            return
+        paused = self._control_paused.is_set()
+        if paused == self._synced_pause:
+            return
+        try:
+            self.client.pause_assistance(self.device_token, paused)
+            self._synced_pause = paused
+        except (RelayConnectionError, RelayHTTPError):
+            # Local input remains blocked while paused; retry the relay sync on
+            # the next successful poll without logging credentials or payloads.
+            self.status_changed.emit("Local control state changed; synchronizing with the relay…")
+
+    def _wait(self):
+        while not self._stop.is_set():
+            try: value = self._decisions.get(timeout=0.2)
+            except Empty: continue
+            if value.get("stop"): return None
+            return value
+        return None
+
+    def _retry(self, operation, label):
+        delay = 0.5
+        while not self._stop.is_set():
+            try: return operation()
+            except RelayConnectionError:
+                self.status_changed.emit(f"Connection interrupted while {label}; reconnecting…")
+            except RelayHTTPError as exc:
+                if not exc.retryable: raise
+                self.status_changed.emit(f"Relay temporarily unavailable while {label}; reconnecting…")
+            self._stop.wait(delay); delay = min(delay * 2, 15)
+        return None
+
+    def run(self):
+        pairing_code = None
+        self.device_token = None
+        failure = None
+        try:
+            start = self.client.start_pairing(self.game, session_mode="assistance")
+            pairing_code = start["pairing_code"]
+            self.pairing_ready.emit(pairing_code)
+            self.status_changed.emit("Waiting for your supporter to claim this assistance code…")
+            retry = 0.5
+            while not self._stop.is_set():
+                try:
+                    response = self.client.poll_device(pairing_code=pairing_code, device_token=self.device_token)
+                    retry = 0.5
+                    if response.get("control_paused") is True and self._synced_pause is False:
+                        # A pause requested from the supporter side is reflected
+                        # on the next poll; never clear a local pause from relay data.
+                        self._control_paused.set()
+                        self.remote_pause.emit()
+                    self._sync_control_pause()
+                except (RelayConnectionError, RelayHTTPError) as exc:
+                    if isinstance(exc, RelayHTTPError) and not exc.retryable: raise
+                    self.status_changed.emit("Connection interrupted; reconnecting…")
+                    self._stop.wait(retry); retry = min(retry * 2, 15); continue
+                event = response.get("event")
+                if not event:
+                    if response.get("status") in {"ended", "expired", "declined"}: break
+                    self._stop.wait(2); continue
+                if event.get("type") == "pairing_request":
+                    self.pairing_requested.emit(event)
+                    choice = self._wait()
+                    if choice is None: break
+                    result = self._retry(lambda: self.client.decide_pairing(pairing_code, event["request_id"], choice["allow"], getattr(self, "proposed_token", None), choice.get("grants")), "confirming pairing")
+                    if not result or result.get("status") != "active":
+                        pairing_code = None
+                        self.status_changed.emit("Pairing declined. No assistance session was created.")
+                        break
+                    self.device_token = self.proposed_token
+                    pairing_code = None
+                    self._grants = choice.get("grants", self._grants)
+                    if self._grants.get("control"):
+                        self._retry(lambda: self.client.pause_assistance(self.device_token, paused=False), "enabling the control you approved")
+                        self._synced_pause = False
+                    self.status_changed.emit(f"Connected supporter: {event.get('supporter_name', 'supporter')}. Access is limited to the permissions you selected.")
+                elif event.get("type") == "assistance_request":
+                    task = event.get("task") or {}
+                    is_input = task.get("type") == "input"
+                    if is_input and (not self._grants.get("control") or self._control_paused.is_set()):
+                        self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], False), "declining input while control is paused")
+                        continue
+                    if not is_input:
+                        self.action_requested.emit(event)
+                        choice = self._wait()
+                        if choice is None: break
+                        if not choice.get("allow"):
+                            self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], False), "declining the requested action")
+                            self.status_changed.emit("Assistance request declined.")
+                            continue
+                    approved = self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], True), "approving the requested action")
+                    if not approved or approved.get("status") != "approved": continue
+                    if is_input:
+                        try:
+                            if self._control_paused.is_set():
+                                raise PermissionError("Remote control was paused")
+                            self.input_active.emit(str(task.get("action", "input")))
+                            result = windows_assistance.perform_mouse_keyboard(task, control_allowed=lambda: not self._control_paused.is_set())
+                        except Exception as exc:
+                            result = {"error": str(exc)[:300]}
+                    else:
+                        self.action_approved.emit(event["request_id"], task)
+                        result = self._wait()
+                        if result is None: break
+                        if "result" not in result: result = {"error": "The local action did not produce a result"}
+                        else: result = result["result"]
+                    published = self._retry(lambda: self.client.publish_assistance_result(self.device_token, event["request_id"], result), "returning the approved result")
+                    if published: self.status_changed.emit("Approved assistance result shared with the connected supporter.")
+        except Exception as exc:
+            failure = str(exc)
+        finally:
+            try:
+                if self.device_token: self.client.end_device_session(self.device_token)
+                elif pairing_code: self.client.cancel_pairing(pairing_code)
+            except Exception:
+                if not failure: failure = "The relay did not confirm session cleanup."
+            if failure: self.error.emit(failure)
+            elif self.device_token: self.status_changed.emit("Disconnected. The device session credential was revoked.")
+            else: self.status_changed.emit("Disconnected. No assistance session was created.")
+
+
+class RemoteAssistanceDialog(QDialog):
+    """Visible Windows session surface; every capability defaults off."""
+    def __init__(self, game, parent=None):
+        super().__init__(parent)
+        self.game = game; self.worker = None
+        self.setWindowTitle(f"Remote assistance — {game.name}")
+        self.resize(610, 390)
+        root = QVBoxLayout(self)
+        intro = QLabel(
+            "Windows only. This is separate from diagnostics-only support. You choose screen sharing, fixed read-only diagnostics, and mouse/keyboard control at pairing. "
+            "Every screen or diagnostic request is shown here before it runs. No shell, PowerShell, UAC bypass, or secure-desktop control is available."
+        )
+        intro.setWordWrap(True); intro.setObjectName("SubInfo"); root.addWidget(intro)
+        root.addWidget(QLabel("Relay base URL (HTTPS is required for remote services):"))
+        self.relay_url = QLineEdit(os.environ.get("GAME_INSTALLER_SUPPORT_URL", "https://game-installer-support.kevinanil5.workers.dev"))
+        root.addWidget(self.relay_url)
+        self.pairing_code = QLabel("No assistance session started"); self.pairing_code.setObjectName("SectionTitle")
+        self.pairing_code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); root.addWidget(self.pairing_code)
+        self.access = QLabel("Access: none"); root.addWidget(self.access)
+        self.control_status = QLabel("Remote control inactive"); self.control_status.setObjectName("SubInfo"); root.addWidget(self.control_status)
+        self.status = QLabel("Not connected"); self.status.setWordWrap(True); root.addWidget(self.status)
+        row = QHBoxLayout()
+        self.start_button = QPushButton("Start assistance session"); self.start_button.setObjectName("PrimaryButton"); self.start_button.clicked.connect(self._start)
+        self.pause_button = QPushButton("Pause remote control"); self.pause_button.setEnabled(False); self.pause_button.clicked.connect(self._toggle_control)
+        self.disconnect_button = QPushButton("Disconnect"); self.disconnect_button.setEnabled(False); self.disconnect_button.clicked.connect(self._disconnect)
+        close = QPushButton("Close"); close.clicked.connect(self.reject)
+        for item in (self.start_button, self.pause_button, self.disconnect_button, close): row.addWidget(item)
+        root.addLayout(row)
+
+    def _start(self):
+        try: client = RelayClient(self.relay_url.text().strip(), timeout=3)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Relay address", str(exc)); return
+        self.worker = RemoteAssistanceWorker(client, self.game)
+        self.worker.pairing_ready.connect(lambda code: self.pairing_code.setText(f"One-time assistance code: {code}\nExpires in 5 minutes"))
+        self.worker.status_changed.connect(self.status.setText)
+        self.worker.pairing_requested.connect(self._pairing_prompt)
+        self.worker.action_requested.connect(self._action_prompt)
+        self.worker.action_approved.connect(self._execute_action)
+        self.worker.input_active.connect(lambda action: self.control_status.setText(f"Remote control active — latest action: {action}"))
+        self.worker.remote_pause.connect(self._remote_pause_detected)
+        self.worker.error.connect(lambda message: self.status.setText(f"Connection error: {message}"))
+        self.worker.finished.connect(self._finished)
+        self.start_button.setEnabled(False); self.relay_url.setEnabled(False); self.disconnect_button.setEnabled(True)
+        self.status.setText("Contacting relay…"); self.worker.start()
+
+    def _pairing_prompt(self, request):
+        dialog = AssistanceGrantDialog(request, request.get("game_name", self.game.name), self)
+        allowed = dialog.exec() == QDialog.DialogCode.Accepted
+        grants = dialog.grants() if allowed else {"screen": False, "commands": False, "control": False}
+        if allowed:
+            self.access.setText("Access enabled: " + ", ".join(name for name, enabled in (("window titles and screenshots", grants["screen"]), ("fixed diagnostics", grants["commands"]), ("mouse and keyboard", grants["control"])) if enabled))
+            if grants["control"]:
+                self.control_status.setText("Remote control active — use Pause now to stop mouse/keyboard input")
+                self.pause_button.setEnabled(True)
+                self.worker._control_paused.clear()
+            self.worker.proposed_token = secrets.token_urlsafe(32)
+        self.worker.respond({"allow": allowed, "grants": grants})
+
+    def _action_prompt(self, event):
+        task = event.get("task", {})
+        kind = task.get("type")
+        if kind == "screenshot":
+            window_id = str(task.get("window_id") or "")
+            if window_id:
+                try:
+                    match = next((row for row in windows_assistance.list_visible_windows() if row["window_id"] == window_id), None)
+                except Exception as exc:
+                    self.status.setText(f"Could not review screenshot target: {str(exc)[:160]}")
+                    self.worker.respond({"allow": False})
+                    return
+                if not match:
+                    self.status.setText("Screenshot request declined because that window is no longer visible.")
+                    self.worker.respond({"allow": False})
+                    return
+                target = f"the visible window “{match['title']}”"
+                detail = f"Capture and share one screenshot of {target}?"
+            else:
+                detail = "Capture and share one screenshot of your primary screen? It may show other open content."
+        else:
+            detail = {"windows": "List visible window titles (these may reveal personal information)?", "diagnostic": f"Run fixed read-only diagnostic operation: {task.get('operation')}?"}.get(kind, "Approve this assistance request?")
+        answer = QMessageBox.question(self, "Approve assistance request", f"Your connected supporter requests: {detail}\n\nThis request expires in about one minute.", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        self.worker.respond({"allow": answer == QMessageBox.StandardButton.Yes})
+
+    def _execute_action(self, request_id, task):
+        try:
+            kind = task.get("type")
+            if kind == "windows": result = {"windows": windows_assistance.list_visible_windows()}
+            elif kind == "screenshot":
+                data = windows_assistance.capture_screenshot(task.get("window_id", ""))
+                import base64
+                result = {"mime_type": "image/jpeg", "data_base64": base64.b64encode(data).decode("ascii"), "description": "One-time Windows screenshot"}
+            elif kind == "diagnostic":
+                if task.get("operation") == "system_summary": result = windows_assistance.system_summary()
+                elif task.get("operation") == "visible_windows": result = {"windows": windows_assistance.list_visible_windows()}
+                elif task.get("operation") == "running_processes": result = {"processes": windows_assistance.list_processes()}
+                else: raise ValueError("Diagnostic operation is not supported")
+            else: raise ValueError("Assistance action is not supported")
+            self.status.setText("Sharing the locally approved result…")
+        except Exception as exc:
+            result = {"error": str(exc)[:300]}
+        self.worker.respond({"result": result})
+
+    def _toggle_control(self):
+        if not self.worker: return
+        paused = not self.worker._control_paused.is_set()
+        self.worker.set_control_paused(paused)
+        self.pause_button.setText("Resume remote control" if paused else "Pause remote control")
+        self.control_status.setText("Remote control paused locally" if paused else "Remote control active — use Pause now to stop mouse/keyboard input")
+
+    def _remote_pause_detected(self):
+        self.pause_button.setText("Resume remote control")
+        self.control_status.setText("Remote control paused by the supporter. You can resume it or disconnect.")
+
+    def _disconnect(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop(); self.disconnect_button.setEnabled(False); self.status.setText("Disconnecting and revoking device access…")
+
+    def _finished(self):
+        self.start_button.setEnabled(True); self.relay_url.setEnabled(True); self.disconnect_button.setEnabled(False); self.pause_button.setEnabled(False)
+
+    def closeEvent(self, event):
+        self._disconnect()
+        if self.worker and self.worker.isRunning():
+            if not self.worker.wait(7_000):
+                event.ignore()
+                self.status.setText("Waiting for the relay to confirm disconnect…")
+                self.worker.finished.connect(self.close)
+                return
+        super().closeEvent(event)
+
+
 class SupportReportDialog(QDialog):
     """Local preview/export flow; this dialog never contacts a support server."""
 
@@ -7190,6 +7510,7 @@ class MainWindow(QMainWindow):
                     on_choose=self._choose_owned_executable,
                     on_support=self._prepare_support_report,
                     on_remote_support=self._start_remote_diagnostics,
+                    on_remote_assist=self._start_remote_assistance if sys.platform == "win32" else None,
                     on_favorite=self._toggle_favorite,
                     is_favorite=game.id in self._favorite_game_ids,
                 ))
@@ -7224,6 +7545,12 @@ class MainWindow(QMainWindow):
 
     def _start_remote_diagnostics(self, game):
         RemoteDiagnosticsDialog(game, self).exec()
+
+    def _start_remote_assistance(self, game):
+        if sys.platform != "win32":
+            QMessageBox.information(self, "Windows only", "Remote assistance is available only in the Windows Game Installer.")
+            return
+        RemoteAssistanceDialog(game, self).exec()
 
     def _launch_owned_game(self, game):
         root = os.path.abspath(os.path.join(default_game_directory(), game.safe_folder_name))

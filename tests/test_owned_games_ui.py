@@ -12,10 +12,12 @@ if sys.platform != "win32":
     raise unittest.SkipTest("Windows installer owned-games UI tests")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication, QMessageBox, QGraphicsBlurEffect
+from PyQt6.QtWidgets import QApplication, QMessageBox, QGraphicsBlurEffect, QDialog
 from PyQt6.QtCore import QEvent, QPointF
 from PyQt6.QtGui import QEnterEvent, QImage, QColor
-from main import Game, GameCard, GdkSetupWorker, MainWindow, RemoteDiagnosticsDialog, RemoteDiagnosticsWorker, artwork_accent
+from main import (Game, GameCard, GdkSetupWorker, MainWindow, RemoteDiagnosticsDialog,
+                  RemoteDiagnosticsWorker, RemoteAssistanceDialog, RemoteAssistanceWorker,
+                  AssistanceGrantDialog, artwork_accent)
 from remote_support.client import RelayClient
 from remote_support.relay import RelayState, make_handler
 
@@ -222,6 +224,88 @@ class OwnedGamesTests(unittest.TestCase):
         with patch.dict(os.environ, {"GAME_INSTALLER_SUPPORT_URL": "http://127.0.0.1:8765"}):
             local_dialog = RemoteDiagnosticsDialog(self.game)
         self.assertEqual(local_dialog.relay_url.text(), "http://127.0.0.1:8765")
+
+    def test_remote_assistance_starts_with_control_paused_and_visible_disconnect(self):
+        dialog = RemoteAssistanceDialog(self.game)
+        self.assertEqual(dialog.status.text(), "Not connected")
+        self.assertEqual(dialog.access.text(), "Access: none")
+        self.assertEqual(dialog.control_status.text(), "Remote control inactive")
+        self.assertFalse(dialog.pause_button.isEnabled())
+        self.assertFalse(dialog.disconnect_button.isEnabled())
+        self.assertTrue(dialog.start_button.isEnabled())
+
+    def test_remote_assistance_grants_default_off_and_pause_is_immediate_and_visible(self):
+        grants = AssistanceGrantDialog({"supporter_name": "Kevin"}, self.game.name)
+        self.assertFalse(grants.screen.isChecked())
+        self.assertFalse(grants.commands.isChecked())
+        self.assertFalse(grants.control.isChecked())
+        dialog = RemoteAssistanceDialog(self.game)
+        worker = RemoteAssistanceWorker(RelayClient("http://127.0.0.1:8765"), self.game)
+        worker._grants["control"] = True
+        worker._control_paused.clear()
+        dialog.worker = worker
+        dialog.pause_button.setEnabled(True)
+        dialog.pause_button.click()
+        self.assertTrue(worker._control_paused.is_set())
+        self.assertEqual(dialog.control_status.text(), "Remote control paused locally")
+        self.assertEqual(dialog.pause_button.text(), "Resume remote control")
+        dialog.pause_button.click()
+        self.assertFalse(worker._control_paused.is_set())
+        self.assertIn("Remote control active", dialog.control_status.text())
+
+    def test_remote_assistance_uses_two_local_clients_and_real_windows_diagnostics(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(RelayState("assist-test-token", "Kevin")))
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown); self.addCleanup(thread.join, 2)
+        supporter = RelayClient(f"http://127.0.0.1:{server.server_port}", supporter_token="assist-test-token")
+        dialog = RemoteAssistanceDialog(self.game); self.addCleanup(dialog.close)
+        dialog.relay_url.setText(f"http://127.0.0.1:{server.server_port}")
+
+        class ApprovedGrant:
+            def __init__(self, *_args): pass
+            def exec(self): return QDialog.DialogCode.Accepted
+            def grants(self): return {"screen": False, "commands": True, "control": False}
+
+        with patch("main.AssistanceGrantDialog", ApprovedGrant), \
+             patch("main.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            dialog._start()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and "One-time assistance code:" not in dialog.pairing_code.text():
+                self.app.processEvents(); time.sleep(0.02)
+            self.assertIn("One-time assistance code:", dialog.pairing_code.text())
+            code = dialog.pairing_code.text().splitlines()[0].split(": ", 1)[1]
+            paired_answer = supporter.supporter_pair(code)
+            self.assertEqual(paired_answer["status"], "awaiting_device_approval")
+
+            devices = []
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not devices:
+                self.app.processEvents(); devices = supporter.supporter_list_devices(); time.sleep(0.02)
+            self.assertEqual(len(devices), 1)
+            self.assertEqual(devices[0]["session_mode"], "assistance")
+            self.assertTrue(devices[0]["grants"]["commands"])
+            with self.assertRaisesRegex(RuntimeError, "Screen sharing is not enabled"):
+                supporter.supporter_list_windows(devices[0]["device_id"])
+
+            request = supporter.supporter_run_diagnostic(devices[0]["device_id"], "system_summary")
+            result = None
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                answer = supporter.supporter_get_assistance_result(request["request_id"])
+                if answer["status"] == "ready":
+                    result = answer["result"]; break
+                time.sleep(0.03)
+            self.assertIsNotNone(result)
+            self.assertIn("Windows", result["os"])
+            self.assertIn("memory_total_gb", result)
+
+            dialog._disconnect()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and dialog.worker.isRunning():
+                self.app.processEvents(); time.sleep(0.02)
+            self.assertFalse(dialog.worker.isRunning())
+            self.assertEqual(supporter.supporter_list_devices(), [])
 
     def test_remote_startup_error_is_not_reported_as_revoked_credential(self):
         class BrokenClient:

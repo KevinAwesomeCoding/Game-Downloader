@@ -63,14 +63,14 @@ class RelayClient:
         except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, ConnectionError) as exc:
             raise RelayConnectionError("Could not reach the support relay") from exc
 
-    def start_pairing(self, game):
-        return self.post("/v1/device/pairing", {"game_id": game.id, "game_name": game.name})
+    def start_pairing(self, game, session_mode="diagnostics"):
+        return self.post("/v1/device/pairing", {"game_id": game.id, "game_name": game.name, "session_mode": session_mode})
 
     def poll_device(self, *, pairing_code=None, device_token=None):
         return self.post("/v1/device/poll", {"pairing_code": pairing_code, "device_token": device_token})
 
-    def decide_pairing(self, pairing_code, request_id, allow, device_token=None):
-        return self.post("/v1/device/pairing-decision", {"pairing_code": pairing_code, "request_id": request_id, "allow": bool(allow), "device_token": device_token})
+    def decide_pairing(self, pairing_code, request_id, allow, device_token=None, grants=None):
+        return self.post("/v1/device/pairing-decision", {"pairing_code": pairing_code, "request_id": request_id, "allow": bool(allow), "device_token": device_token, "grants": grants or {}})
 
     def cancel_pairing(self, pairing_code):
         return self.post("/v1/device/cancel", {"pairing_code": pairing_code})
@@ -83,6 +83,15 @@ class RelayClient:
 
     def end_device_session(self, device_token):
         return self.post("/v1/device/end", {"device_token": device_token})
+
+    def decide_assistance(self, device_token, request_id, allow):
+        return self.post("/v1/device/assistance-decision", {"device_token": device_token, "request_id": request_id, "allow": bool(allow)})
+
+    def publish_assistance_result(self, device_token, request_id, result):
+        return self.post("/v1/device/assistance-result", {"device_token": device_token, "request_id": request_id, "result": result})
+
+    def pause_assistance(self, device_token, paused=True):
+        return self.post("/v1/device/assistance-pause", {"device_token": device_token, "paused": bool(paused)})
 
     def mcp_call(self, name, arguments, request_id=1):
         return self.post("/mcp", {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}, supporter=True)
@@ -110,3 +119,24 @@ class RelayClient:
 
     def supporter_end_session(self, device_id):
         return self.supporter_call("end_diagnostics_session", {"device_id": device_id})
+
+    def supporter_list_windows(self, device_id):
+        return self.supporter_call("list_remote_windows", {"device_id": device_id})
+
+    def supporter_screenshot(self, device_id, window_id=""):
+        return self.supporter_call("capture_remote_screen", {"device_id": device_id, "window_id": window_id})
+
+    def supporter_run_diagnostic(self, device_id, operation):
+        return self.supporter_call("run_remote_diagnostic", {"device_id": device_id, "operation": operation})
+
+    def supporter_input(self, device_id, action, **parameters):
+        return self.supporter_call("send_remote_input", {"device_id": device_id, "action": action, **parameters})
+
+    def supporter_get_assistance_result(self, request_id):
+        return self.supporter_call("get_remote_assistance_result", {"request_id": request_id})
+
+    def supporter_pause_control(self, device_id):
+        return self.supporter_call("pause_remote_control", {"device_id": device_id})
+
+    def supporter_end_assistance(self, device_id):
+        return self.supporter_call("end_remote_assistance", {"device_id": device_id})

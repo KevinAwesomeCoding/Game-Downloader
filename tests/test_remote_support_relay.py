@@ -110,8 +110,44 @@ class RemoteSupportRelayTests(unittest.TestCase):
         tools = response["result"]["tools"]
         self.assertEqual(
             {tool["name"] for tool in tools},
-            {"pair_device", "list_devices", "request_diagnostics", "get_diagnostics", "end_diagnostics_session"},
+            {"pair_device", "list_devices", "request_diagnostics", "get_diagnostics", "end_diagnostics_session",
+             "list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "send_remote_input",
+             "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"},
         )
+
+    def test_remote_assistance_session_gates_each_action_and_expires_results(self):
+        game = type("Game", (), {"id": "assist", "name": "Assist Game"})()
+        pairing = self.device.start_pairing(game, session_mode="assistance")
+        self.supporter.supporter_pair(pairing["pairing_code"])
+        pair_event = self.device.poll_device(pairing_code=pairing["pairing_code"])["event"]
+        token = secrets.token_urlsafe(32)
+        self.device.decide_pairing(pairing["pairing_code"], pair_event["request_id"], True, token,
+                                   grants={"screen": False, "commands": True, "control": True})
+        with self.assertRaisesRegex(RuntimeError, "diagnostics-only session"):
+            self.supporter.supporter_request_diagnostics(pairing["device_id"])
+        with self.assertRaisesRegex(RuntimeError, "not a diagnostics-only session"):
+            self.supporter.supporter_end_session(pairing["device_id"])
+        with self.assertRaisesRegex(RuntimeError, "Screen sharing is not enabled"):
+            self.supporter.supporter_list_windows(pairing["device_id"])
+        input_request = self.supporter.supporter_input(pairing["device_id"], "key", key="ENTER")
+        self.device.pause_assistance(token, paused=True)
+        self.assertIsNone(self.device.poll_device(device_token=token)["event"])
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            self.supporter.supporter_get_assistance_result(input_request["request_id"])
+        self.device.pause_assistance(token, paused=False)
+        request = self.supporter.supporter_run_diagnostic(pairing["device_id"], "system_summary")
+        event = self.device.poll_device(device_token=token)["event"]
+        self.assertEqual(event["type"], "assistance_request")
+        self.assertEqual(event["task"]["operation"], "system_summary")
+        with self.assertRaisesRegex(RuntimeError, "not approved"):
+            self.device.publish_assistance_result(token, request["request_id"], {"os": "Windows"})
+        self.device.decide_assistance(token, request["request_id"], allow=True)
+        self.device.publish_assistance_result(token, request["request_id"], {"os": "Windows"})
+        self.assertEqual(self.supporter.supporter_get_assistance_result(request["request_id"]),
+                         {"status": "ready", "result": {"os": "Windows"}})
+        self.assertEqual(self.supporter.supporter_get_assistance_result(request["request_id"])["status"], "read")
+        with self.assertRaisesRegex(RuntimeError, "not enabled"):
+            self.supporter.supporter_run_diagnostic(pairing["device_id"], "arbitrary_shell")
 
 
 if __name__ == "__main__":

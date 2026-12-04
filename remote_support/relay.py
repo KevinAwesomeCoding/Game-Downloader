@@ -28,6 +28,13 @@ TOOL_DEFINITIONS = [
     {"name": "request_diagnostics", "description": "Ask the device owner to approve a diagnostics report for the locally selected game.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
     {"name": "get_diagnostics", "description": "Check a report request, or retrieve its one-time report after local approval.", "inputSchema": {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}},
     {"name": "end_diagnostics_session", "description": "End one of this supporter's active diagnostic sessions.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
+    {"name": "list_remote_windows", "description": "Request a locally approved list of visible windows in a remote-assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
+    {"name": "capture_remote_screen", "description": "Request one locally approved screenshot from a remote-assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "window_id": {"type": "string"}}, "required": ["device_id"]}},
+    {"name": "run_remote_diagnostic", "description": "Request one fixed diagnostic operation after local approval.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "operation": {"type": "string", "enum": ["system_summary", "visible_windows", "running_processes"]}}, "required": ["device_id", "operation"]}},
+    {"name": "send_remote_input", "description": "Send one bounded input action while device owner has enabled active control.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "action": {"type": "string", "enum": ["click", "move", "scroll", "key", "text"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "delta": {"type": "integer"}, "key": {"type": "string"}, "text": {"type": "string"}}, "required": ["device_id", "action"]}},
+    {"name": "get_remote_assistance_result", "description": "Retrieve a one-time assistance result.", "inputSchema": {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}},
+    {"name": "pause_remote_control", "description": "Pause input for an assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
+    {"name": "end_remote_assistance", "description": "End an assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
 ]
 
 
@@ -42,6 +49,7 @@ class RelayState:
         self.devices = {}
         self.pairing_codes = {}
         self.requests = {}
+        self.assistance = {}
 
     def authenticate(self, authorization):
         candidate = (authorization or "").removeprefix("Bearer ")
@@ -65,6 +73,12 @@ class RelayState:
                 if device and device.get("pending_request") == request_id:
                     device["pending_request"] = None
                 del self.requests[request_id]
+        for request_id, request in list(self.assistance.items()):
+            if now - request["created_at"] > 60 or request["status"] in ("rejected", "expired"):
+                device = self.devices.get(request["device_id"])
+                if device and device.get("pending_request") == request_id:
+                    device["pending_request"] = None
+                del self.assistance[request_id]
         for device_id, device in list(self.devices.items()):
             if device["status"] == "ended" and now - device["last_seen"] > SESSION_TTL:
                 del self.devices[device_id]
@@ -72,6 +86,7 @@ class RelayState:
     def start_pairing(self, payload):
         game_id = str(payload.get("game_id", ""))[:120]
         game_name = str(payload.get("game_name", ""))[:160]
+        session_mode = "assistance" if payload.get("session_mode") == "assistance" else "diagnostics"
         if not game_id or not game_name:
             raise ValueError("Select a game before starting support")
         with self.lock:
@@ -82,7 +97,8 @@ class RelayState:
                 "device_id": device_id, "game_id": game_id, "game_name": game_name,
                 "status": "pairing", "pairing_code": code, "pairing_request_id": None,
                 "token_hash": None, "created_at": self.clock(),
-                "last_seen": self.clock(), "pending_request": None,
+                "last_seen": self.clock(), "pending_request": None, "session_mode": session_mode,
+                "grants": {"screen": False, "commands": False, "control": False}, "control_paused": True,
             }
             self.pairing_codes[code] = {"device_id": device_id, "created_at": self.clock()}
             return {"device_id": device_id, "pairing_code": code, "expires_in_seconds": PAIR_TTL}
@@ -113,15 +129,20 @@ class RelayState:
             device = self._device_from_credentials(payload)
             device["last_seen"] = self.clock()
             if device["status"] == "consent_pending":
-                return {"event": {"type": "pairing_request", "request_id": device["pairing_request_id"], "supporter_name": device["supporter_name"], "game_name": device["game_name"]}}
+                return {"event": {"type": "pairing_request", "request_id": device["pairing_request_id"], "supporter_name": device["supporter_name"], "game_name": device["game_name"], "session_mode": device.get("session_mode", "diagnostics")}}
             if device["status"] != "active":
                 return {"event": None, "status": device["status"]}
             request_id = device.get("pending_request")
             if request_id:
+                task = self.assistance.get(request_id)
+                if task and task.get("task", {}).get("type") == "input" and device.get("control_paused") and task["status"] == "pending":
+                    task["status"] = "rejected"; device["pending_request"] = None
+                if task and task["status"] == "pending":
+                    return {"event": {"type": "assistance_request", "request_id": request_id, "task": task["task"]}, "control_paused": device.get("control_paused", True)}
                 request = self.requests.get(request_id)
                 if request and request["status"] == "pending":
                     return {"event": {"type": "diagnostics_request", "request_id": request_id, "game_name": device["game_name"]}}
-            return {"event": None, "status": device["status"]}
+            return {"event": None, "status": device["status"], "control_paused": device.get("control_paused", True)}
 
     def device_pairing_decision(self, payload):
         with self.lock:
@@ -144,7 +165,12 @@ class RelayState:
                 return {"status": "active"}
             if device["status"] != "consent_pending":
                 raise ValueError("Pairing request is no longer active")
-            device.update({"status": "active", "token_hash": token_hash, "pairing_code": None, "last_seen": self.clock()})
+            grants = payload.get("grants") or {}
+            device.update({"status": "active", "token_hash": token_hash, "pairing_code": None, "last_seen": self.clock(),
+                           "grants": {"screen": bool(grants.get("screen")) if device.get("session_mode") == "assistance" else False,
+                                      "commands": bool(grants.get("commands")) if device.get("session_mode") == "assistance" else False,
+                                      "control": bool(grants.get("control")) if device.get("session_mode") == "assistance" else False},
+                           "control_paused": not bool(grants.get("control"))})
             return {"status": "active"}
 
     def device_cancel_pairing(self, payload):
@@ -162,6 +188,8 @@ class RelayState:
         with self.lock:
             self._cleanup()
             device = self._owned_device(device_id)
+            if device.get("session_mode", "diagnostics") != "diagnostics":
+                raise ValueError("Diagnostics reports require a diagnostics-only session")
             if device["status"] != "active":
                 raise ValueError("Diagnostic session is not active")
             if device.get("pending_request"):
@@ -210,15 +238,20 @@ class RelayState:
             device["pending_request"] = None
             return {"status": "ready"}
 
-    def end_session(self, device_id):
+    def end_session(self, device_id, expected_mode=None):
         with self.lock:
             device = self._owned_device(device_id)
+            if expected_mode and device.get("session_mode", "diagnostics") != expected_mode:
+                raise ValueError(f"This is not a {expected_mode}-only session")
             device["status"] = "ended"
             device["token_hash"] = None
             request_id = device.get("pending_request")
             if request_id in self.requests:
                 self.requests[request_id]["status"] = "rejected"
                 self.requests[request_id]["report"] = None
+            for assistance in self.assistance.values():
+                if assistance["device_id"] == device_id:
+                    assistance.update({"status": "expired", "result": None})
             device["pending_request"] = None
             return {"status": "ended", "device_id": device_id}
 
@@ -227,10 +260,74 @@ class RelayState:
             device = self._device_from_credentials(payload)
             return self.end_session(device["device_id"])
 
+    def request_assistance(self, device_id, task):
+        with self.lock:
+            self._cleanup()
+            device = self._owned_device(device_id)
+            if device.get("session_mode") != "assistance": raise ValueError("This is a diagnostics-only session")
+            grants = device.get("grants", {})
+            if task.get("type") in ("windows", "screenshot") and not grants.get("screen"): raise ValueError("Screen sharing is not enabled")
+            if task.get("type") == "diagnostic" and (not grants.get("commands") or task.get("operation") not in ("system_summary", "visible_windows", "running_processes")): raise ValueError("Diagnostic operation is not enabled")
+            if task.get("type") == "input" and (not grants.get("control") or device.get("control_paused")): raise ValueError("Remote control is paused or disabled")
+            if device.get("pending_request"): raise ValueError("Another assistance action is pending")
+            request_id = secrets.token_urlsafe(16)
+            self.assistance[request_id] = {"request_id": request_id, "device_id": device_id, "task": task, "status": "pending", "created_at": self.clock(), "result": None}
+            device["pending_request"] = request_id
+            return {"request_id": request_id, "status": "awaiting_device_approval", "task": task}
+
+    def device_assistance_decision(self, payload):
+        with self.lock:
+            device = self._device_from_credentials(payload)
+            request = self.assistance.get(payload.get("request_id"))
+            if not request or request.get("device_id") != device["device_id"]: raise ValueError("Assistance action is no longer active")
+            if request["status"] == "approved" and payload.get("allow"): return {"status": "approved", "task": request["task"]}
+            if request["status"] == "rejected" and not payload.get("allow"): return {"status": "rejected"}
+            if request["status"] != "pending": raise ValueError("Assistance action is no longer active")
+            if not payload.get("allow"):
+                request["status"] = "rejected"; device["pending_request"] = None
+                return {"status": "rejected"}
+            if request["task"].get("type") == "input" and (not device.get("grants", {}).get("control") or device.get("control_paused")): raise ValueError("Interactive control is not active")
+            request["status"] = "approved"
+            return {"status": "approved", "task": request["task"]}
+
+    def device_publish_assistance(self, payload):
+        with self.lock:
+            device = self._device_from_credentials(payload)
+            request = self.assistance.get(payload.get("request_id"))
+            if not request or request["device_id"] != device["device_id"]: raise ValueError("The device owner has not approved this assistance action")
+            if len(json.dumps(payload.get("result"), ensure_ascii=False).encode("utf-8")) > 420 * 1024: raise ValueError("Assistance result exceeds the size limit")
+            if request["status"] == "ready" and request["result"] == payload.get("result"): return {"status": "ready"}
+            if request["status"] != "approved": raise ValueError("The device owner has not approved this assistance action")
+            request.update({"status": "ready", "result": payload.get("result"), "expires_at": self.clock() + 60})
+            device["pending_request"] = None
+            return {"status": "ready"}
+
+    def supporter_get_assistance(self, request_id):
+        with self.lock:
+            self._cleanup()
+            request = self.assistance.get(request_id)
+            if not request: raise ValueError("Assistance result expired")
+            self._owned_device(request["device_id"])
+            if request["status"] == "ready":
+                result = request["result"]; request.update({"result": None, "status": "read"})
+                return {"status": "ready", "result": result}
+            return {"status": request["status"], "result": None}
+
+    def device_pause_control(self, payload):
+        with self.lock:
+            device = self._device_from_credentials(payload)
+            if not device.get("grants", {}).get("control"): raise ValueError("Interactive control is not enabled")
+            device["control_paused"] = bool(payload.get("paused", True))
+            if device["control_paused"] and device.get("pending_request"):
+                pending = self.assistance.get(device["pending_request"])
+                if pending and pending.get("task", {}).get("type") == "input" and pending["status"] == "pending":
+                    pending["status"] = "rejected"; device["pending_request"] = None
+            return {"status": "paused" if device["control_paused"] else "active"}
+
     def supporter_list_devices(self):
         with self.lock:
             self._cleanup()
-            return [{"device_id": d["device_id"], "game_id": d["game_id"], "game_name": d["game_name"], "status": d["status"], "supporter_name": d.get("supporter_name")}
+            return [{"device_id": d["device_id"], "game_id": d["game_id"], "game_name": d["game_name"], "status": d["status"], "supporter_name": d.get("supporter_name"), "session_mode": d.get("session_mode", "diagnostics"), "grants": d.get("grants", {})}
                     for d in self.devices.values() if d["status"] == "active"]
 
     def supporter_get_report(self, request_id):
@@ -283,7 +380,20 @@ class RelayState:
         if name == "get_diagnostics":
             return self.supporter_get_report(str(arguments.get("request_id", "")))
         if name == "end_diagnostics_session":
-            return self.end_session(str(arguments.get("device_id", "")))
+            return self.end_session(str(arguments.get("device_id", "")), "diagnostics")
+        if name == "list_remote_windows": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "windows"})
+        if name == "capture_remote_screen": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "screenshot", "window_id": str(arguments.get("window_id", ""))})
+        if name == "run_remote_diagnostic": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "diagnostic", "operation": arguments.get("operation")})
+        if name == "send_remote_input": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "input", **arguments})
+        if name == "get_remote_assistance_result": return self.supporter_get_assistance(str(arguments.get("request_id", "")))
+        if name == "pause_remote_control":
+            with self.lock:
+                device = self._owned_device(str(arguments.get("device_id", ""))); device["control_paused"] = True
+                if device.get("pending_request"):
+                    pending = self.assistance.get(device["pending_request"])
+                    if pending and pending.get("task", {}).get("type") == "input" and pending["status"] == "pending": pending["status"] = "rejected"; device["pending_request"] = None
+                return {"status": "paused"}
+        if name == "end_remote_assistance": return self.end_session(str(arguments.get("device_id", "")), "assistance")
         raise ValueError("Unknown tool")
 
 
@@ -332,6 +442,9 @@ def make_handler(state):
                 return state.device_publish_report(payload)
             if path == "/v1/device/end":
                 return state.end_session_for_token(payload)
+            if path == "/v1/device/assistance-decision": return state.device_assistance_decision(payload)
+            if path == "/v1/device/assistance-result": return state.device_publish_assistance(payload)
+            if path == "/v1/device/assistance-pause": return state.device_pause_control(payload)
             if path == "/mcp":
                 if not state.authenticate(self.headers.get("Authorization")):
                     return (401, {"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": -32001, "message": "Authentication required"}})

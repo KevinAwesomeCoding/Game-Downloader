@@ -42,8 +42,8 @@ let server;
 let testClientIp = "127.0.0.1";
 let testIpCounter = 1;
 
-async function accessToken(sub = ownerSubject) {
-  const claims = { iss: env.OAUTH_ISSUER, aud: env.OAUTH_AUDIENCE, sub, email: "supporter@example.test", email_verified: true, scope: env.OAUTH_SCOPE, iat: Math.floor(currentTime / 1000), exp: Math.floor(currentTime / 1000) + 3600 };
+async function accessToken(sub = ownerSubject, scope = env.OAUTH_SCOPE) {
+  const claims = { iss: env.OAUTH_ISSUER, aud: env.OAUTH_AUDIENCE, sub, email: "supporter@example.test", email_verified: true, scope, iat: Math.floor(currentTime / 1000), exp: Math.floor(currentTime / 1000) + 3600 };
   const head = base64url(Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "test-key" })));
   const body = base64url(Buffer.from(JSON.stringify(claims)));
   const signed = `${head}.${body}`;
@@ -92,8 +92,8 @@ class DeviceClient {
   constructor(pairingCode) { this.pairingCode = pairingCode; this.deviceToken = null; }
   credential() { return this.deviceToken ? { device_token: this.deviceToken } : { pairing_code: this.pairingCode }; }
   poll() { return post("/v1/device/poll", this.credential()); }
-  async decidePairing(requestId, allow, deviceToken) {
-    const result = await post("/v1/device/pairing-decision", { ...this.credential(), request_id: requestId, allow, device_token: deviceToken });
+  async decidePairing(requestId, allow, deviceToken, grants) {
+    const result = await post("/v1/device/pairing-decision", { ...this.credential(), request_id: requestId, allow, device_token: deviceToken, grants });
     if (allow) { this.deviceToken = deviceToken; this.pairingCode = null; }
     return result;
   }
@@ -102,6 +102,9 @@ class DeviceClient {
   }
   publish(requestId, report) { return post("/v1/device/report", { ...this.credential(), request_id: requestId, report }); }
   end() { return post("/v1/device/end", this.credential()); }
+  assistanceDecision(requestId, allow) { return post("/v1/device/assistance-decision", { ...this.credential(), request_id: requestId, allow }); }
+  assistanceResult(requestId, result) { return post("/v1/device/assistance-result", { ...this.credential(), request_id: requestId, result }); }
+  pause() { return post("/v1/device/assistance-pause", this.credential()); }
 }
 
 const reportFixture = (gameId = "puzzle", withLogs = false) => ({
@@ -200,6 +203,8 @@ test("OAuth auth, resource challenge, and owner isolation reject unauthorized su
   const otherToken = await accessToken("auth0|other-user");
   const wrongOwner = await fetch(`${origin}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${otherToken}`, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) });
   assert.equal(wrongOwner.status, 401);
+  const diagnosticTools = await post("/mcp", { jsonrpc: "2.0", id: 3, method: "tools/list" }, await accessToken());
+  assert.equal(diagnosticTools.result.tools.some((item) => item.name === "send_remote_input"), false);
   await assert.rejects(() => post("/v1/device/poll", { pairing_code: "bad-pairing-code-123456" }), { status: 401 });
 });
 
@@ -231,4 +236,102 @@ test("session expires after inactivity and alarm deletes expired reports", async
   const { token } = await pairDevice("session-expiry", "Session Expiry Game");
   currentTime += 60 * 60 * 1000 + 1;
   assert.equal((await post("/v1/device/poll", { device_token: token })).status, "expired");
+});
+
+test("remote assistance requires its own OAuth scope, an assistance pairing, and local capability grants", async () => {
+  const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
+  const diagnosticsOnlyToken = accessToken(ownerSubject, "game-support:diagnostics");
+  const pairing = await post("/v1/device/pairing", { game_id: "assist", game_name: "Assist Game", session_mode: "assistance" });
+  const pending = new DeviceClient(pairing.pairing_code);
+  await assert.rejects(() => tool("pair_device", { pairing_code: pairing.pairing_code }, accessToken(ownerSubject, "game-support:diagnostics")), /remote-assist permission is required to pair/);
+  await tool("pair_device", { pairing_code: pairing.pairing_code }, assistanceToken);
+  const pairEvent = (await pending.poll()).event;
+  assert.equal(pairEvent.session_mode, "assistance");
+  const deviceToken = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  await pending.decidePairing(pairEvent.request_id, true, deviceToken, { screen: false, commands: true, control: true });
+  const device = new DeviceClient(); device.deviceToken = deviceToken;
+  const bothScopes = accessToken(ownerSubject, "game-support:diagnostics game-support:remote-assist");
+  await assert.rejects(() => tool("request_diagnostics", { device_id: pairing.device_id }, bothScopes), /diagnostics-only session/);
+  await assert.rejects(() => tool("end_diagnostics_session", { device_id: pairing.device_id }, bothScopes), /not a diagnostics-only session/);
+  assert.equal((await tool("list_devices", {}, diagnosticsOnlyToken)).devices.length, 0);
+  assert.equal((await tool("list_devices", {}, assistanceToken)).devices.length, 1);
+  await assert.rejects(() => tool("list_remote_windows", { device_id: pairing.device_id }, diagnosticsOnlyToken), /remote-assist permission is required/);
+  await assert.rejects(() => tool("capture_remote_screen", { device_id: pairing.device_id }, assistanceToken), /not enabled/);
+
+  const task = await tool("run_remote_diagnostic", { device_id: pairing.device_id, operation: "system_summary" }, assistanceToken);
+  const event = (await device.poll()).event;
+  assert.equal(event.type, "assistance_request");
+  assert.deepEqual(event.task, { type: "diagnostic", operation: "system_summary" });
+  await assert.rejects(() => device.assistanceResult(task.request_id, { os: "Windows" }), /has not approved/);
+  await device.assistanceDecision(task.request_id, true);
+  await device.assistanceDecision(task.request_id, true);
+  await device.assistanceResult(task.request_id, { os: "Windows test" });
+  await device.assistanceResult(task.request_id, { os: "Windows test" });
+  assert.deepEqual(await tool("get_remote_assistance_result", { request_id: task.request_id }, assistanceToken), { status: "ready", result: { os: "Windows test" } });
+  assert.equal((await tool("get_remote_assistance_result", { request_id: task.request_id }, assistanceToken)).status, "read");
+  await assert.rejects(() => tool("run_remote_diagnostic", { device_id: pairing.device_id, operation: "powershell" }, assistanceToken), /not enabled/);
+});
+
+test("remote assistance owner rejection, pause, disconnect, and expiry revoke actions and results", async () => {
+  const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
+  const pairing = await post("/v1/device/pairing", { game_id: "assist2", game_name: "Assist Game 2", session_mode: "assistance" });
+  const pending = new DeviceClient(pairing.pairing_code);
+  await tool("pair_device", { pairing_code: pairing.pairing_code }, assistanceToken);
+  const event = (await pending.poll()).event;
+  const deviceToken = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  await pending.decidePairing(event.request_id, true, deviceToken, { screen: true, commands: true, control: true });
+  const device = new DeviceClient(); device.deviceToken = deviceToken;
+  const task = await tool("list_remote_windows", { device_id: pairing.device_id }, assistanceToken);
+  const approval = (await device.poll()).event;
+  await device.assistanceDecision(approval.request_id, false);
+  assert.equal((await tool("get_remote_assistance_result", { request_id: task.request_id }, assistanceToken)).status, "rejected");
+
+  await tool("pause_remote_control", { device_id: pairing.device_id }, assistanceToken);
+  await assert.rejects(() => tool("send_remote_input", { device_id: pairing.device_id, action: "key", key: "ENTER" }, assistanceToken), /paused/);
+  const task2 = await tool("list_remote_windows", { device_id: pairing.device_id }, assistanceToken);
+  await device.pause();
+  await device.end();
+  assert.equal((await tool("get_remote_assistance_result", { request_id: task2.request_id }, assistanceToken)).status, "expired");
+  await assert.rejects(() => post("/v1/device/poll", { device_token: deviceToken }), { status: 401 });
+
+  const pairing3 = await post("/v1/device/pairing", { game_id: "assist3", game_name: "Assist Game 3", session_mode: "assistance" });
+  const pending3 = new DeviceClient(pairing3.pairing_code);
+  await tool("pair_device", { pairing_code: pairing3.pairing_code }, assistanceToken);
+  const event3 = (await pending3.poll()).event;
+  const token3 = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  await pending3.decidePairing(event3.request_id, true, token3, { screen: true, commands: true, control: true });
+  const task3 = await tool("list_remote_windows", { device_id: pairing3.device_id }, assistanceToken);
+  currentTime += 60_001;
+  await broker.alarm();
+  await assert.rejects(() => tool("get_remote_assistance_result", { request_id: task3.request_id }, assistanceToken), /not found or has expired/);
+});
+
+test("screen sharing is consent-gated, each screenshot is approved, and MCP returns image content once", async () => {
+  const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
+  const pairing = await post("/v1/device/pairing", { game_id: "screen", game_name: "Screen Game", session_mode: "assistance" });
+  const device = new DeviceClient(pairing.pairing_code);
+  await tool("pair_device", { pairing_code: pairing.pairing_code }, assistanceToken);
+  const pairEvent = (await device.poll()).event;
+  const deviceToken = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  await device.decidePairing(pairEvent.request_id, true, deviceToken, { screen: true, commands: false, control: false });
+  device.deviceToken = deviceToken;
+
+  const windowsRequest = await tool("list_remote_windows", { device_id: pairing.device_id }, assistanceToken);
+  const windowsEvent = (await device.poll()).event;
+  assert.equal(windowsEvent.type, "assistance_request");
+  await device.assistanceDecision(windowsEvent.request_id, true);
+  const windowsResult = { windows: [{ window_id: "12345", title: "Test window" }] };
+  await device.assistanceResult(windowsRequest.request_id, windowsResult);
+  assert.deepEqual(await tool("get_remote_assistance_result", { request_id: windowsRequest.request_id }, assistanceToken), { status: "ready", result: windowsResult });
+
+  const screenshot = await tool("capture_remote_screen", { device_id: pairing.device_id, window_id: "12345" }, assistanceToken);
+  const screenshotEvent = (await device.poll()).event;
+  assert.equal(screenshotEvent.task.type, "screenshot");
+  await device.assistanceDecision(screenshotEvent.request_id, true);
+  await device.assistanceResult(screenshot.request_id, { mime_type: "image/jpeg", data_base64: Buffer.from("jpeg-test").toString("base64"), description: "test screenshot" });
+  const token = await assistanceToken;
+  const imageResponse = await post("/mcp", { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "get_remote_assistance_result", arguments: { request_id: screenshot.request_id } } }, token);
+  assert.equal(imageResponse.result.content[0].type, "image");
+  assert.equal(imageResponse.result.content[0].mimeType, "image/jpeg");
+  assert.equal(imageResponse.result.content[0].data, Buffer.from("jpeg-test").toString("base64"));
 });
