@@ -5696,6 +5696,9 @@ class RemoteDiagnosticsWorker(QThread):
     def run(self):
         pairing_code = None
         device_token = None
+        error_message = None
+        cleanup_error = None
+        cleanup_confirmed = False
         proposed_device_token = secrets.token_urlsafe(32)
         retry_delay = 0.5
         try:
@@ -5772,16 +5775,31 @@ class RemoteDiagnosticsWorker(QThread):
                     else:
                         self.status_changed.emit("Diagnostics request declined.")
         except Exception as exc:
-            self.error.emit(str(exc))
+            error_message = str(exc)
         finally:
             try:
                 if device_token:
                     self.client.end_device_session(device_token)
+                    cleanup_confirmed = True
                 elif pairing_code:
                     self.client.cancel_pairing(pairing_code)
+                    cleanup_confirmed = True
             except Exception:
-                pass
-            self.status_changed.emit("Disconnected. The device session credential was revoked.")
+                cleanup_error = "The relay did not confirm session cleanup."
+            if error_message:
+                if cleanup_error:
+                    error_message = f"{error_message} {cleanup_error}"
+                self.error.emit(error_message)
+            elif device_token and cleanup_confirmed:
+                self.status_changed.emit("Disconnected. The device session credential was revoked.")
+            elif device_token:
+                self.status_changed.emit("Disconnected. The relay did not confirm credential revocation.")
+            elif pairing_code and cleanup_confirmed:
+                self.status_changed.emit("Disconnected. Pairing code cancelled; no device session was created.")
+            elif pairing_code:
+                self.status_changed.emit("Disconnected. No device session was created; the pairing code will expire in 5 minutes.")
+            else:
+                self.status_changed.emit("Disconnected. No device session was created.")
 
 
 class DiagnosticConsentDialog(QDialog):
@@ -5842,7 +5860,10 @@ class RemoteDiagnosticsDialog(QDialog):
         root.addWidget(intro)
 
         root.addWidget(QLabel("Relay base URL (omit /mcp; remote services must use HTTPS):"))
-        self.relay_url = QLineEdit(os.environ.get("GAME_INSTALLER_SUPPORT_URL", "http://127.0.0.1:8765"))
+        self.relay_url = QLineEdit(os.environ.get(
+            "GAME_INSTALLER_SUPPORT_URL",
+            "https://game-installer-support.kevinanil5.workers.dev",
+        ))
         self.relay_url.setPlaceholderText("https://your-support-relay.example")
         root.addWidget(self.relay_url)
         self.pairing_code = QLabel("No session started")

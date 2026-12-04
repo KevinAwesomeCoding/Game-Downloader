@@ -59,8 +59,10 @@ owner checks the opt-in box and reviews the preview.
 ### How pairing will work from Codex
 
 1. The other person opens the installed game's **Start remote diagnostics
-   session…** control, enters the hosted HTTPS relay URL, and starts a session.
-   Game Installer displays a five-minute code and waits visibly for a supporter.
+   session…** control and starts a session. The hosted Worker URL is prefilled;
+   `GAME_INSTALLER_SUPPORT_URL` can override it for a private deployment or
+   localhost testing. Game Installer displays a five-minute code and waits
+   visibly for a supporter.
 2. In a Codex chat where the remote MCP server is installed and authenticated,
    Kevin calls `pair_device` with the code. The device shows the selected game
    and authenticated supporter identity; its owner accepts or declines.

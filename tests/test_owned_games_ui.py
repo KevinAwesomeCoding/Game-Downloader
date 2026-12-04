@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QMessageBox, QGraphicsBlurEffect
 from PyQt6.QtCore import QEvent, QPointF
 from PyQt6.QtGui import QEnterEvent, QImage, QColor
-from main import Game, GameCard, GdkSetupWorker, MainWindow, RemoteDiagnosticsDialog, artwork_accent
+from main import Game, GameCard, GdkSetupWorker, MainWindow, RemoteDiagnosticsDialog, RemoteDiagnosticsWorker, artwork_accent
 from remote_support.client import RelayClient
 from remote_support.relay import RelayState, make_handler
 
@@ -210,6 +210,32 @@ class OwnedGamesTests(unittest.TestCase):
         self.assertEqual(dialog.disconnect_button.text(), "Disconnect")
         self.assertFalse(dialog.disconnect_button.isEnabled())
         self.assertTrue(dialog.start_button.isEnabled())
+
+    def test_remote_diagnostics_defaults_to_hosted_relay_and_honors_override(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GAME_INSTALLER_SUPPORT_URL", None)
+            default_dialog = RemoteDiagnosticsDialog(self.game)
+        self.assertEqual(
+            default_dialog.relay_url.text(),
+            "https://game-installer-support.kevinanil5.workers.dev",
+        )
+        with patch.dict(os.environ, {"GAME_INSTALLER_SUPPORT_URL": "http://127.0.0.1:8765"}):
+            local_dialog = RemoteDiagnosticsDialog(self.game)
+        self.assertEqual(local_dialog.relay_url.text(), "http://127.0.0.1:8765")
+
+    def test_remote_startup_error_is_not_reported_as_revoked_credential(self):
+        class BrokenClient:
+            def start_pairing(self, _game):
+                raise RuntimeError("Could not reach the support relay")
+
+        worker = RemoteDiagnosticsWorker(BrokenClient(), self.game)
+        errors = []
+        statuses = []
+        worker.error.connect(errors.append)
+        worker.status_changed.connect(statuses.append)
+        worker.run()
+        self.assertEqual(errors, ["Could not reach the support relay"])
+        self.assertFalse(any("revoked" in status.lower() for status in statuses))
 
     def test_remote_session_ui_pairs_and_returns_a_report_to_separate_support_client(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(RelayState("test-token", "Kevin")))
