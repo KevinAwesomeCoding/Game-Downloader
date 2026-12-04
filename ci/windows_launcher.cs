@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -84,8 +85,56 @@ internal static class Launcher
         return active;
     }
 
-    private static void PruneCache(string root, string currentTarget)
+    private static bool RepairPinnedTaskbarLinks(string root, string launcher)
     {
+        string root64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFullPath(root)));
+        string launcher64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(Path.GetFullPath(launcher)));
+        string script = @"
+$ErrorActionPreference = 'Stop'
+$root = [IO.Path]::GetFullPath([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('ROOT64'))).TrimEnd('\', '/') + '\'
+$launcher = [IO.Path]::GetFullPath([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('LAUNCHER64')))
+$pinned = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData) + '\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+if (Test-Path -LiteralPath $pinned) {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($file in Get-ChildItem -LiteralPath $pinned -Filter '*.lnk' -File) {
+        $shortcut = $shell.CreateShortcut($file.FullName)
+        if (-not $shortcut.TargetPath) { continue }
+        $target = [IO.Path]::GetFullPath($shortcut.TargetPath)
+        if ($target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -and
+            [IO.Path]::GetFileName($target) -ieq 'GameInstaller.exe') {
+            $shortcut.TargetPath = $launcher
+            $shortcut.WorkingDirectory = [IO.Path]::GetDirectoryName($launcher)
+            $shortcut.IconLocation = $launcher + ',0'
+            $shortcut.Save()
+        }
+    }
+}
+".Replace("ROOT64", root64).Replace("LAUNCHER64", launcher64);
+        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        var start = new ProcessStartInfo("powershell.exe", "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        try {
+            using (Process process = Process.Start(start)) {
+                if (process == null) return false;
+                if (!process.WaitForExit(15000)) {
+                    process.Kill();
+                    return false;
+                }
+                return process.ExitCode == 0;
+            }
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    private static void PruneCache(string root, string currentTarget, string launcher)
+    {
+        // User-pinned shortcuts may point at the versioned extracted exe. Move
+        // those links to the stable launcher before pruning that cache folder.
+        if (!RepairPinnedTaskbarLinks(root, launcher)) return;
         bool processListComplete;
         HashSet<string> active = ActiveCacheDirectories(root, out processListComplete);
         if (!processListComplete) return;
@@ -154,8 +203,10 @@ internal static class Launcher
                     // Each launcher package has a new hash directory. Keep the
                     // one we are about to run and any older build still in use;
                     // stale and abandoned package copies are removed here.
-                    try { PruneCache(root, target); }
-                    catch (Exception) { /* Cache cleanup must never block startup. */ }
+                    if (!diagnostic) {
+                        try { PruneCache(root, target, launcher); }
+                        catch (Exception) { /* Cache cleanup must never block startup. */ }
+                    }
                 } finally { if (locked) mutex.ReleaseMutex(); }
             }
             var info = new ProcessStartInfo(exe);
