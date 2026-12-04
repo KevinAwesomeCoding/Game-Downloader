@@ -5,6 +5,8 @@ __pycache__/
 *.pyc
 dist/
 build/
+.wrangler/
+remote_support/cloudflare/.wrangler/
 *.spec
 project_game_catalog_workflow.md
 macos/GameDownloaderMac/.build/

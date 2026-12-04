@@ -36,6 +36,8 @@ For details about Defender exclusions, their risks, and the limits of source rev
   delivery domains that are not supported can prevent a download.
 - Friendly loading / error states, a **Retry** button, **Refresh**, and a
   "Last updated" timestamp.
+- Local, user-reviewed support reports for installed games; logs are opt-in and
+  nothing is sent automatically. See [Remote diagnostics status and design](REMOTE-SUPPORT.md).
 - All long-running work runs on background threads — the window never freezes.
 
 ---

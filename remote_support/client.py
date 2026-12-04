@@ -1,0 +1,107 @@
+"""HTTP client used by Game Installer's visible, consent-driven session UI."""
+
+from __future__ import annotations
+
+import json
+import http.client
+import socket
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+
+class RelayHTTPError(RuntimeError):
+    def __init__(self, status, message):
+        super().__init__(f"Relay returned HTTP {status}: {message}")
+        self.status = status
+        self.retryable = status == 429 or status >= 500
+
+
+class RelayConnectionError(RuntimeError):
+    """A transient transport failure; callers may retry the same operation."""
+
+
+class RelayClient:
+    def __init__(self, base_url, *, supporter_token=None, timeout=20):
+        self.base_url = base_url.rstrip("/")
+        self.supporter_token = supporter_token
+        self.timeout = timeout
+        parsed = urlsplit(self.base_url)
+        if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("Remote support relays must use HTTPS")
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("Enter a valid HTTP(S) relay URL")
+
+    def post(self, path, payload, *, supporter=False):
+        request = urllib.request.Request(
+            self.base_url + path,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Cache-Control": "no-store"},
+            method="POST",
+        )
+        if supporter:
+            if not self.supporter_token:
+                raise ValueError("Supporter authentication is not configured")
+            request.add_header("Authorization", "Bearer " + self.supporter_token)
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                if response.status == 202:
+                    return None
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+                message = body.get("error") or body.get("message") or "Relay request failed"
+            except Exception:
+                message = "Relay request failed"
+            raise RelayHTTPError(exc.code, message) from exc
+        except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, ConnectionError) as exc:
+            raise RelayConnectionError("Could not reach the support relay") from exc
+
+    def start_pairing(self, game):
+        return self.post("/v1/device/pairing", {"game_id": game.id, "game_name": game.name})
+
+    def poll_device(self, *, pairing_code=None, device_token=None):
+        return self.post("/v1/device/poll", {"pairing_code": pairing_code, "device_token": device_token})
+
+    def decide_pairing(self, pairing_code, request_id, allow, device_token=None):
+        return self.post("/v1/device/pairing-decision", {"pairing_code": pairing_code, "request_id": request_id, "allow": bool(allow), "device_token": device_token})
+
+    def cancel_pairing(self, pairing_code):
+        return self.post("/v1/device/cancel", {"pairing_code": pairing_code})
+
+    def decide_diagnostics(self, device_token, request_id, allow, include_logs=False):
+        return self.post("/v1/device/diagnostics-decision", {"device_token": device_token, "request_id": request_id, "allow": bool(allow), "include_logs": bool(include_logs)})
+
+    def publish_report(self, device_token, request_id, report):
+        return self.post("/v1/device/report", {"device_token": device_token, "request_id": request_id, "report": report})
+
+    def end_device_session(self, device_token):
+        return self.post("/v1/device/end", {"device_token": device_token})
+
+    def mcp_call(self, name, arguments, request_id=1):
+        return self.post("/mcp", {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}, supporter=True)
+
+    def mcp_list_tools(self):
+        return self.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, supporter=True)
+
+    def supporter_call(self, name, arguments):
+        response = self.mcp_call(name, arguments)
+        if "error" in response:
+            raise RuntimeError(response["error"]["message"])
+        return response["result"]["structuredContent"]
+
+    def supporter_pair(self, pairing_code):
+        return self.supporter_call("pair_device", {"pairing_code": pairing_code})
+
+    def supporter_list_devices(self):
+        return self.supporter_call("list_devices", {})["devices"]
+
+    def supporter_request_diagnostics(self, device_id):
+        return self.supporter_call("request_diagnostics", {"device_id": device_id})
+
+    def supporter_get_diagnostics(self, request_id):
+        return self.supporter_call("get_diagnostics", {"request_id": request_id})
+
+    def supporter_end_session(self, device_id):
+        return self.supporter_call("end_diagnostics_session", {"device_id": device_id})

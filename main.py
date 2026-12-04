@@ -45,6 +45,7 @@ import zipfile
 from datetime import datetime
 
 import requests
+import secrets
 from download_support import (Downloader as HostedDownloader, Stopped as DownloadStopped,
                               canonical_source, choose_faster_source, download_host_name)
 from host_resolver_client import provider_for, helper_command, resolve_source
@@ -55,7 +56,10 @@ from search_support import matches_game_search
 from macos.backend.itch_login import sign_in as itch_sign_in
 from macos.backend.mortuary_coop import configure_mortuary_role
 from desktop_profile import desktop_profile
+from support_diagnostics import build_report as build_support_report, format_report as format_support_report
 from gdk_support import find_gdk_helper, run_gdk_helper, registered_gdk_app
+from remote_support.client import RelayClient, RelayConnectionError, RelayHTTPError
+from queue import Empty, Queue
 try:
     from PyQt6.QtCore import (
         Qt, QObject, QThread, QThreadPool, QRunnable, QSize, QRect, QPoint,
@@ -3834,11 +3838,13 @@ class GameCard(QFrame):
     THUMB_H = 130
 
     def __init__(self, game: Game, on_click, *, installed=False, on_choose=None,
-                 on_favorite=None, is_favorite=False):
+                 on_favorite=None, is_favorite=False, on_support=None, on_remote_support=None):
         super().__init__()
         self.game = game
         self._on_click = on_click
         self._on_choose = on_choose
+        self._on_support = on_support
+        self._on_remote_support = on_remote_support
         self._installed = installed
         self._accent = QColor(game.card_color or '#2dd4bf')
         self._card_hovered = False
@@ -4087,8 +4093,15 @@ class GameCard(QFrame):
         if self._installed and self._on_choose:
             menu = QMenu(self)
             choose = menu.addAction("Choose game executable…")
-            if menu.exec(event.globalPos()) == choose:
+            support = menu.addAction("Prepare support report…") if self._on_support else None
+            remote = menu.addAction("Start remote diagnostics session…") if self._on_remote_support else None
+            selected = menu.exec(event.globalPos())
+            if selected == choose:
                 self._on_choose(self.game)
+            elif support is not None and selected == support:
+                self._on_support(self.game)
+            elif remote is not None and selected == remote:
+                self._on_remote_support(self.game)
         else:
             super().contextMenuEvent(event)
 
@@ -5633,6 +5646,391 @@ class GdkSetupWorker(QThread):
             self.result_ready.emit('', str(exc))
 
 
+class RemoteDiagnosticsWorker(QThread):
+    pairing_ready = pyqtSignal(str)
+    status_changed = pyqtSignal(str)
+    pairing_requested = pyqtSignal(object)
+    diagnostics_requested = pyqtSignal(object)
+    error = pyqtSignal(str)
+
+    def __init__(self, client, game):
+        super().__init__()
+        self.client = client
+        self.game = game
+        self._stop = threading.Event()
+        self._decisions = Queue()
+
+    def respond(self, decision):
+        self._decisions.put(decision)
+
+    def stop(self):
+        self._stop.set()
+        self._decisions.put({"stop": True})
+
+    def _wait_for_decision(self):
+        while not self._stop.is_set():
+            try:
+                decision = self._decisions.get(timeout=0.25)
+            except Empty:
+                continue
+            if decision.get("stop"):
+                return None
+            return decision
+        return None
+
+    def _retry_transient(self, operation, label):
+        delay = 0.5
+        while not self._stop.is_set():
+            try:
+                return operation()
+            except RelayConnectionError:
+                self.status_changed.emit(f"Connection interrupted while {label}; reconnecting…")
+            except RelayHTTPError as exc:
+                if not exc.retryable:
+                    raise
+                self.status_changed.emit(f"Relay temporarily unavailable while {label}; reconnecting…")
+            self._stop.wait(delay)
+            delay = min(delay * 2, 15.0)
+        return None
+
+    def run(self):
+        pairing_code = None
+        device_token = None
+        proposed_device_token = secrets.token_urlsafe(32)
+        retry_delay = 0.5
+        try:
+            started = self.client.start_pairing(self.game)
+            pairing_code = started["pairing_code"]
+            self.pairing_ready.emit(pairing_code)
+            self.status_changed.emit("Waiting for your supporter to claim the code…")
+            while not self._stop.is_set():
+                try:
+                    response = self.client.poll_device(pairing_code=pairing_code, device_token=device_token)
+                    retry_delay = 0.5
+                except RelayConnectionError:
+                    self.status_changed.emit("Connection interrupted; reconnecting…")
+                    self._stop.wait(retry_delay)
+                    retry_delay = min(retry_delay * 2, 15.0)
+                    continue
+                except RelayHTTPError as exc:
+                    if not exc.retryable:
+                        raise
+                    self.status_changed.emit("Relay temporarily unavailable; reconnecting…")
+                    self._stop.wait(retry_delay)
+                    retry_delay = min(retry_delay * 2, 15.0)
+                    continue
+                event = response.get("event")
+                if not event:
+                    if response.get("status") == "ended":
+                        break
+                    # Stay below the hosted relay's per-device poll limit while
+                    # keeping consent prompts responsive.
+                    self._stop.wait(2.0)
+                    continue
+                if event.get("type") == "pairing_request":
+                    self.pairing_requested.emit(event)
+                    decision = self._wait_for_decision()
+                    if decision is None:
+                        break
+                    result = self._retry_transient(
+                        lambda: self.client.decide_pairing(
+                            pairing_code, event["request_id"], decision["allow"], proposed_device_token,
+                        ),
+                        "confirming pairing",
+                    )
+                    if result is None:
+                        break
+                    if result["status"] != "active":
+                        self.status_changed.emit("Pairing declined. No session was created.")
+                        pairing_code = None
+                        break
+                    device_token = proposed_device_token
+                    pairing_code = None
+                    self.status_changed.emit("Connected. Each diagnostics request still needs your approval.")
+                elif event.get("type") == "diagnostics_request":
+                    self.diagnostics_requested.emit(event)
+                    decision = self._wait_for_decision()
+                    if decision is None:
+                        break
+                    approved = self._retry_transient(
+                        lambda: self.client.decide_diagnostics(
+                            device_token, event["request_id"], decision["allow"], decision.get("include_logs", False),
+                        ),
+                        "sending your decision",
+                    )
+                    if approved is None:
+                        break
+                    if approved["status"] == "approved":
+                        report = decision["report"]
+                        published = self._retry_transient(
+                            lambda: self.client.publish_report(device_token, event["request_id"], report),
+                            "sending the approved report",
+                        )
+                        if published is None:
+                            break
+                        self.status_changed.emit("Approved report sent to the paired support session.")
+                    else:
+                        self.status_changed.emit("Diagnostics request declined.")
+        except Exception as exc:
+            self.error.emit(str(exc))
+        finally:
+            try:
+                if device_token:
+                    self.client.end_device_session(device_token)
+                elif pairing_code:
+                    self.client.cancel_pairing(pairing_code)
+            except Exception:
+                pass
+            self.status_changed.emit("Disconnected. The device session credential was revoked.")
+
+
+class DiagnosticConsentDialog(QDialog):
+    def __init__(self, game_name, report_builder, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Approve diagnostics request")
+        self._report_builder = report_builder
+        self.report = report_builder(False)
+        root = QVBoxLayout(self)
+        self.resize(760, 620)
+        text = QLabel(
+            f"Your paired supporter requests a diagnostics report for {game_name}.\n\n"
+            "Review the report below. It includes the selected game, coarse OS/hardware details, and matching crash dump metadata. "
+            "Crash dump contents are never included. Installer logs are unchecked by default."
+        )
+        text.setWordWrap(True)
+        root.addWidget(text)
+        self.include_logs = QCheckBox("Also include recent redacted Game Installer logs")
+        self.include_logs.setChecked(False)
+        self.include_logs.toggled.connect(self._refresh_preview)
+        root.addWidget(self.include_logs)
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setPlainText(format_support_report(self.report))
+        root.addWidget(self.preview, 1)
+        buttons = QHBoxLayout()
+        approve = QPushButton("Approve this report")
+        approve.setObjectName("PrimaryButton")
+        approve.clicked.connect(self.accept)
+        decline = QPushButton("Decline")
+        decline.clicked.connect(self.reject)
+        buttons.addWidget(approve)
+        buttons.addWidget(decline)
+        root.addLayout(buttons)
+
+    def _refresh_preview(self, include_logs):
+        self.report = self._report_builder(bool(include_logs))
+        self.preview.setPlainText(format_support_report(self.report))
+
+
+class RemoteDiagnosticsDialog(QDialog):
+    """Visible pairing, consent, status, and disconnect controls for one game."""
+
+    def __init__(self, game, parent=None):
+        super().__init__(parent)
+        self.game = game
+        self.worker = None
+        self.setWindowTitle(f"Remote diagnostics — {game.name}")
+        self.resize(560, 340)
+        root = QVBoxLayout(self)
+        intro = QLabel(
+            "This starts a diagnostics-only session for the selected game. "
+            "Share the one-time code only with your supporter. They cannot run commands or control the desktop. "
+            "You approve pairing and every report request here."
+        )
+        intro.setWordWrap(True)
+        intro.setObjectName("SubInfo")
+        root.addWidget(intro)
+
+        root.addWidget(QLabel("Relay base URL (omit /mcp; remote services must use HTTPS):"))
+        self.relay_url = QLineEdit(os.environ.get("GAME_INSTALLER_SUPPORT_URL", "http://127.0.0.1:8765"))
+        self.relay_url.setPlaceholderText("https://your-support-relay.example")
+        root.addWidget(self.relay_url)
+        self.pairing_code = QLabel("No session started")
+        self.pairing_code.setObjectName("SectionTitle")
+        self.pairing_code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self.pairing_code)
+        self.status = QLabel("Not connected")
+        self.status.setWordWrap(True)
+        self.status.setObjectName("SubInfo")
+        root.addWidget(self.status)
+        buttons = QHBoxLayout()
+        self.start_button = QPushButton("Start session")
+        self.start_button.setObjectName("PrimaryButton")
+        self.start_button.clicked.connect(self._start_session)
+        buttons.addWidget(self.start_button)
+        self.disconnect_button = QPushButton("Disconnect")
+        self.disconnect_button.setEnabled(False)
+        self.disconnect_button.clicked.connect(self._disconnect)
+        buttons.addWidget(self.disconnect_button)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        root.addLayout(buttons)
+
+    def _start_session(self):
+        try:
+            client = RelayClient(self.relay_url.text().strip())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Relay address", str(exc))
+            return
+        self.worker = RemoteDiagnosticsWorker(client, self.game)
+        self.worker.pairing_ready.connect(self._show_pairing_code)
+        self.worker.status_changed.connect(self.status.setText)
+        self.worker.pairing_requested.connect(self._approve_pairing)
+        self.worker.diagnostics_requested.connect(self._approve_diagnostics)
+        self.worker.error.connect(lambda message: self.status.setText(f"Connection error: {message}"))
+        self.worker.finished.connect(self._worker_finished)
+        self.start_button.setEnabled(False)
+        self.relay_url.setEnabled(False)
+        self.disconnect_button.setEnabled(True)
+        self.status.setText("Contacting relay…")
+        self.worker.start()
+
+    def _show_pairing_code(self, code):
+        self.pairing_code.setText(f"One-time pairing code: {code}\nExpires in 5 minutes")
+
+    def _approve_pairing(self, request):
+        answer = QMessageBox.question(
+            self, "Approve support pairing",
+            f"{request.get('supporter_name', 'A supporter')} wants to pair with this device for {request.get('game_name', self.game.name)}.\n\n"
+            "Approving lets this person request diagnostics for this game. You will approve each report separately. "
+            "No commands or desktop control are available.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        self.worker.respond({"allow": answer == QMessageBox.StandardButton.Yes})
+
+    def _approve_diagnostics(self, request):
+        def build_report(include_logs):
+            root = os.path.abspath(os.path.join(default_game_directory(), self.game.safe_folder_name))
+            prefs = load_prefs()
+            choices = prefs.get("owned_game_executables", {})
+            choice = choices.get(self.game.safe_folder_name) if isinstance(choices, dict) else None
+            executable = os.path.abspath(os.path.join(root, choice)) if choice and not os.path.isabs(choice) else choice
+            if not executable or not os.path.isfile(executable):
+                executable = game_launch_executable(root, self.game)
+            return build_support_report(
+                self.game, root, executable,
+                include_logs=include_logs,
+                log_paths={"installer": _DEBUG_LOG, "updater": os.path.join(app_dir(), "updater_debug.log")},
+            )
+
+        dialog = DiagnosticConsentDialog(request.get("game_name", self.game.name), build_report, self)
+        approved = dialog.exec() == QDialog.DialogCode.Accepted
+        self.worker.respond({
+            "allow": approved,
+            "include_logs": approved and dialog.include_logs.isChecked(),
+            "report": dialog.report if approved else None,
+        })
+
+    def _disconnect(self):
+        if self.worker and self.worker.isRunning():
+            self.disconnect_button.setEnabled(False)
+            self.status.setText("Disconnecting and revoking the device credential…")
+            self.worker.stop()
+
+    def _worker_finished(self):
+        self.start_button.setEnabled(True)
+        self.relay_url.setEnabled(True)
+        self.disconnect_button.setEnabled(False)
+
+    def closeEvent(self, event):
+        self._disconnect()
+        if self.worker and self.worker.isRunning():
+            self.worker.wait(20_000)
+        super().closeEvent(event)
+
+
+class SupportReportDialog(QDialog):
+    """Local preview/export flow; this dialog never contacts a support server."""
+
+    def __init__(self, game, parent=None):
+        super().__init__(parent)
+        self.game = game
+        self._report_json = None
+        self.setWindowTitle(f"Support report — {game.name}")
+        self.resize(760, 620)
+        root = QVBoxLayout(self)
+
+        intro = QLabel(
+            "This prepares a report on this PC only. Nothing is uploaded or sent. "
+            "Review the preview before saving it or sharing it yourself."
+        )
+        intro.setWordWrap(True)
+        intro.setObjectName("SubInfo")
+        root.addWidget(intro)
+
+        self.include_logs = QCheckBox("Include recent Game Installer logs (redacted and size-limited)")
+        self.include_logs.setChecked(False)
+        self.include_logs.toggled.connect(self._invalidate_preview)
+        root.addWidget(self.include_logs)
+
+        self.preview_text = QPlainTextEdit()
+        self.preview_text.setReadOnly(True)
+        self.preview_text.setPlaceholderText("Select Preview diagnostics to collect and review the report.")
+        root.addWidget(self.preview_text, 1)
+
+        buttons = QHBoxLayout()
+        self.preview_button = QPushButton("Preview diagnostics")
+        self.preview_button.setObjectName("PrimaryButton")
+        self.preview_button.clicked.connect(self._build_preview)
+        buttons.addWidget(self.preview_button)
+        self.save_button = QPushButton("Save reviewed report…")
+        self.save_button.setObjectName("SpacewarButton")
+        self.save_button.setEnabled(False)
+        self.save_button.clicked.connect(self._save_report)
+        buttons.addWidget(self.save_button)
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(self.reject)
+        buttons.addWidget(close_button)
+        root.addLayout(buttons)
+
+    def _invalidate_preview(self, *_args):
+        self._report_json = None
+        self.save_button.setEnabled(False)
+        self.preview_text.clear()
+
+    def _build_preview(self):
+        root = os.path.abspath(os.path.join(default_game_directory(), self.game.safe_folder_name))
+        prefs = load_prefs()
+        choices = prefs.get("owned_game_executables", {})
+        choice = choices.get(self.game.safe_folder_name) if isinstance(choices, dict) else None
+        executable = os.path.abspath(os.path.join(root, choice)) if choice and not os.path.isabs(choice) else choice
+        if not executable or not os.path.isfile(executable):
+            executable = game_launch_executable(root, self.game)
+        log_paths = {
+            "installer": _DEBUG_LOG,
+            "updater": os.path.join(app_dir(), "updater_debug.log"),
+        }
+        report = build_support_report(
+            self.game, root, executable,
+            include_logs=self.include_logs.isChecked(), log_paths=log_paths,
+        )
+        self._report_json = format_support_report(report)
+        self.preview_text.setPlainText(self._report_json)
+        self.save_button.setEnabled(True)
+
+    def _save_report(self):
+        if not self._report_json:
+            return
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(self.game.id or "game")).strip(".-") or "game"
+        filename = f"game-installer-support-{safe_id}.json"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save reviewed support report", filename, "JSON files (*.json)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        try:
+            with open(path, "w", encoding="utf-8") as stream:
+                stream.write(self._report_json)
+        except OSError as exc:
+            QMessageBox.warning(self, "Could not save report", str(exc))
+            return
+        QMessageBox.information(self, "Support report saved", f"Saved the reviewed report to:\n{path}")
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -6769,6 +7167,8 @@ class MainWindow(QMainWindow):
                 self.cards_layout.addWidget(GameCard(
                     game, self._launch_owned_game, installed=True,
                     on_choose=self._choose_owned_executable,
+                    on_support=self._prepare_support_report,
+                    on_remote_support=self._start_remote_diagnostics,
                     on_favorite=self._toggle_favorite,
                     is_favorite=game.id in self._favorite_game_ids,
                 ))
@@ -6797,6 +7197,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Could not save", "The executable choice could not be saved.")
             return None
         return path
+
+    def _prepare_support_report(self, game):
+        SupportReportDialog(game, self).exec()
+
+    def _start_remote_diagnostics(self, game):
+        RemoteDiagnosticsDialog(game, self).exec()
 
     def _launch_owned_game(self, game):
         root = os.path.abspath(os.path.join(default_game_directory(), game.safe_folder_name))

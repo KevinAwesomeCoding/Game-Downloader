@@ -1,7 +1,10 @@
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +15,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QMessageBox, QGraphicsBlurEffect
 from PyQt6.QtCore import QEvent, QPointF
 from PyQt6.QtGui import QEnterEvent, QImage, QColor
-from main import Game, GameCard, GdkSetupWorker, MainWindow, artwork_accent
+from main import Game, GameCard, GdkSetupWorker, MainWindow, RemoteDiagnosticsDialog, artwork_accent
+from remote_support.client import RelayClient
+from remote_support.relay import RelayState, make_handler
 
 
 class OwnedGamesTests(unittest.TestCase):
@@ -174,6 +179,93 @@ class OwnedGamesTests(unittest.TestCase):
              patch("main.subprocess.Popen") as launch:
             self.window._launch_owned_game(self.game)
         launch.assert_not_called()
+
+    def test_installed_game_context_menu_routes_to_local_support_report(self):
+        from types import SimpleNamespace
+
+        class Menu:
+            def __init__(self, _parent):
+                self.actions = []
+
+            def addAction(self, label):
+                self.actions.append(label)
+                return label
+
+            def exec(self, _position):
+                return next(action for action in self.actions if action.startswith("Prepare support report"))
+
+        opened = []
+        card = GameCard(
+            self.game, lambda _game: None, installed=True,
+            on_choose=lambda _game: None,
+            on_support=opened.append,
+        )
+        with patch("main.QMenu", Menu):
+            card.contextMenuEvent(SimpleNamespace(globalPos=lambda: None))
+        self.assertEqual(opened, [self.game])
+
+    def test_remote_diagnostics_dialog_exposes_visible_status_and_disconnect(self):
+        dialog = RemoteDiagnosticsDialog(self.game)
+        self.assertEqual(dialog.status.text(), "Not connected")
+        self.assertEqual(dialog.disconnect_button.text(), "Disconnect")
+        self.assertFalse(dialog.disconnect_button.isEnabled())
+        self.assertTrue(dialog.start_button.isEnabled())
+
+    def test_remote_session_ui_pairs_and_returns_a_report_to_separate_support_client(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(RelayState("test-token", "Kevin")))
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server_thread.join, 2)
+
+        supporter = RelayClient(f"http://127.0.0.1:{server.server_port}", supporter_token="test-token")
+        dialog = RemoteDiagnosticsDialog(self.game)
+        self.addCleanup(dialog.close)
+        dialog.relay_url.setText(f"http://127.0.0.1:{server.server_port}")
+
+        with patch("main.default_game_directory", return_value=str(self.source)), \
+             patch("main.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+             patch("main.DiagnosticConsentDialog.exec", return_value=1):
+            dialog._start_session()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and "One-time pairing code:" not in dialog.pairing_code.text():
+                self.app.processEvents()
+                time.sleep(0.02)
+            self.assertIn("One-time pairing code:", dialog.pairing_code.text())
+            code = dialog.pairing_code.text().splitlines()[0].split(": ", 1)[1]
+            claimed = supporter.supporter_pair(code)
+            self.assertEqual(claimed["status"], "awaiting_device_approval")
+
+            deadline = time.monotonic() + 5
+            devices = []
+            while time.monotonic() < deadline and not devices:
+                self.app.processEvents()
+                devices = supporter.supporter_list_devices()
+                time.sleep(0.02)
+            self.assertEqual(len(devices), 1)
+            request = supporter.supporter_request_diagnostics(devices[0]["device_id"])
+
+            deadline = time.monotonic() + 8
+            received = None
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                result = supporter.supporter_get_diagnostics(request["request_id"])
+                if result["status"] == "ready":
+                    received = result["report"]
+                    break
+                time.sleep(0.03)
+            self.assertIsNotNone(received)
+            self.assertEqual(received["game"]["id"], self.game.id)
+            self.assertNotIn("app_logs", received)
+
+            dialog._disconnect()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and dialog.worker.isRunning():
+                self.app.processEvents()
+                time.sleep(0.02)
+            self.assertFalse(dialog.worker.isRunning())
+            self.assertEqual(supporter.supporter_list_devices(), [])
 
     def test_moves_game_and_updates_folder(self):
         warning, save = self.run_move()

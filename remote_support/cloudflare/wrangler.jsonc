@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "game-installer-support",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-11-24",
+  "workers_dev": true,
+  "observability": { "enabled": false },
+  "durable_objects": {
+    "bindings": [
+      { "name": "BROKER", "class_name": "SupportBroker" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SupportBroker"] }
+  ]
+}
