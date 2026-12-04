@@ -60,5 +60,14 @@ class PlatformRulesTests(unittest.TestCase):
         missing = tracked - self.matches['windows'] - self.matches['macos']
         self.assertFalse(missing, f'Tracked paths without a build rule: {sorted(missing)}')
 
+    def test_remote_assistance_test_prerelease_is_windows_only_and_non_stable(self):
+        text = (ROOT / '.github' / 'workflows' / 'build.yml').read_text(encoding='utf-8')
+        self.assertIn('      test_prerelease:', text)
+        self.assertIn('TEST_PRERELEASE: ${{ inputs.test_prerelease }}', text)
+        self.assertIn("if [[ \"$TEST_PRERELEASE\" == \"true\" ]]", text)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.test_prerelease == true", text)
+        self.assertIn("prerelease: ${{ inputs.test_prerelease == true }}", text)
+        self.assertIn('Windows remote-assistance test prerelease', text)
+
 
 if __name__ == '__main__': unittest.main()

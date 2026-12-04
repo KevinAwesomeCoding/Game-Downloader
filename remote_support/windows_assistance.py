@@ -1,15 +1,19 @@
-"""Bounded, Windows-only operations for consented remote assistance.
+"""Windows operations for owner-approved remote assistance.
 
-This module never starts a shell or launches a process. Screen capture and input
-are one-shot operations and are called only after the visible Qt session UI has
-approved/granted that capability.
+Screen capture, input, diagnostics, and commands are called only after the
+visible Qt session UI has approved the request. Commands run as the signed-in
+user, without elevation, with bounded runtime and returned output.
 """
 
 from __future__ import annotations
 
 import ctypes
 import platform
+import shutil
+import subprocess
 import sys
+import threading
+import time
 from ctypes import wintypes
 
 from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
@@ -33,6 +37,13 @@ _KEYS = {
     "LEFT": 0x25, "RIGHT": 0x27, "HOME": 0x24, "END": 0x23,
 }
 _PROCESSENTRY32W = None
+MAX_COMMAND_CHARS = 4000
+MAX_COMMAND_OUTPUT_CHARS = 48 * 1024
+# UTF-8 may need four bytes per Unicode code point. Keep a strict per-stream
+# memory bound while draining excess output so the child cannot block on a full
+# pipe and prevent its runtime limit from taking effect.
+MAX_COMMAND_OUTPUT_BYTES = MAX_COMMAND_OUTPUT_CHARS * 4
+MAX_COMMAND_SECONDS = 35
 
 
 def _require_windows():
@@ -40,10 +51,40 @@ def _require_windows():
         raise RuntimeError("Remote assistance is currently supported on Windows only")
 
 
+def process_is_elevated():
+    """Return whether this process has an elevated Windows access token."""
+    _require_windows()
+    TOKEN_QUERY = 0x0008
+    TokenElevation = 20
+    class TOKEN_ELEVATION(ctypes.Structure):
+        _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+    token = wintypes.HANDLE()
+    advapi32 = ctypes.windll.advapi32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        raise OSError("Windows could not check this app's permission level")
+    try:
+        elevation = TOKEN_ELEVATION()
+        returned = wintypes.DWORD()
+        if not advapi32.GetTokenInformation(token, TokenElevation, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(returned)):
+            raise OSError("Windows could not check this app's permission level")
+        return bool(elevation.TokenIsElevated)
+    finally:
+        kernel32.CloseHandle(token)
+
+
 def list_visible_windows():
     """Return visible, titled top-level windows, excluding this helper dialog."""
     _require_windows()
     rows = []
+    current_pid = ctypes.windll.kernel32.GetCurrentProcessId()
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     @callback_type
@@ -55,13 +96,17 @@ def list_visible_windows():
             return True
         title = ctypes.create_unicode_buffer(min(length + 1, 512))
         user32.GetWindowTextW(hwnd, title, len(title))
-        if not title.value or title.value.startswith("Remote assistance"):
+        if not title.value:
             return True
         rect = wintypes.RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)) or rect.right - rect.left < 40 or rect.bottom - rect.top < 30:
             return True
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        # Exclude every Game Installer-owned window, including consent dialogs
+        # whose title might include a game name or a one-time pairing code.
+        if pid.value == current_pid:
+            return True
         rows.append({
             "window_id": str(int(hwnd)), "title": title.value[:240], "process_id": int(pid.value),
             "bounds": {"left": rect.left, "top": rect.top, "width": max(0, rect.right - rect.left), "height": max(0, rect.bottom - rect.top)},
@@ -123,6 +168,138 @@ def list_processes():
     finally:
         kernel32.CloseHandle(snapshot)
     return rows
+
+
+def run_approved_command(command, *, timeout=MAX_COMMAND_SECONDS, cancel_event=None):
+    """Run one owner-approved PowerShell script as this user, without elevation.
+
+    The script is sent over stdin rather than placed in the process command
+    line. Output is returned to the caller and is never written to a log/file.
+    """
+    _require_windows()
+    if not isinstance(command, str) or not command.strip() or len(command) > MAX_COMMAND_CHARS:
+        raise ValueError(f"Command must contain 1 to {MAX_COMMAND_CHARS} characters")
+    if "\x00" in command:
+        raise ValueError("Command contains an invalid NUL character")
+    executable = shutil.which("pwsh.exe") or shutil.which("powershell.exe") or shutil.which("powershell")
+    if not executable:
+        raise RuntimeError("PowerShell is not installed or could not be found")
+    bounded_timeout = max(1, min(int(timeout), MAX_COMMAND_SECONDS))
+    kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "shell": False, "bufsize": 0}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    process = subprocess.Popen(
+        [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
+        **kwargs,
+    )
+    deadline = time.monotonic() + bounded_timeout
+    output = bytearray()
+    error_output = bytearray()
+    output_truncated = threading.Event()
+
+    def drain(stream, target):
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    return
+                remaining = MAX_COMMAND_OUTPUT_BYTES - len(target)
+                if remaining > 0:
+                    target.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    output_truncated.set()
+        except OSError:
+            return
+
+    def send_command():
+        remaining = memoryview(command.encode("utf-8"))
+        try:
+            while remaining:
+                written = process.stdin.write(remaining)
+                if not written:
+                    break
+                remaining = remaining[written:]
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+
+    stdout_reader = threading.Thread(target=drain, args=(process.stdout, output), daemon=True)
+    stderr_reader = threading.Thread(target=drain, args=(process.stderr, error_output), daemon=True)
+    input_writer = threading.Thread(target=send_command, daemon=True)
+    stdout_reader.start()
+    stderr_reader.start()
+    input_writer.start()
+    timed_out = False
+    cancelled = False
+
+    def terminate_process_tree():
+        """Stop PowerShell and its still-running descendants on cancellation."""
+        if process.poll() is not None:
+            return
+        if sys.platform == "win32":
+            taskkill = shutil.which("taskkill.exe")
+            if taskkill:
+                try:
+                    subprocess.run(
+                        [taskkill, "/PID", str(process.pid), "/T", "/F"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, check=False, timeout=3,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+    try:
+        while process.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                terminate_process_tree()
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                terminate_process_tree()
+                break
+            time.sleep(min(0.05, remaining))
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    except Exception:
+        if process.poll() is None:
+            process.kill(); process.wait()
+        raise
+    finally:
+        for thread in (input_writer, stdout_reader, stderr_reader):
+            thread.join(timeout=2)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+    stdout = output.decode("utf-8", errors="replace")
+    stderr = error_output.decode("utf-8", errors="replace")
+    return {
+        "exit_code": None if timed_out or cancelled else int(process.returncode),
+        "stdout": stdout[:MAX_COMMAND_OUTPUT_CHARS],
+        "stderr": stderr[:MAX_COMMAND_OUTPUT_CHARS],
+        "truncated": output_truncated.is_set() or len(stdout) > MAX_COMMAND_OUTPUT_CHARS or len(stderr) > MAX_COMMAND_OUTPUT_CHARS,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "elevated": process_is_elevated(),
+    }
 
 
 def capture_screenshot(window_id=""):

@@ -138,10 +138,14 @@ if not _log.handlers:
     _log.addHandler(_fh)
 
 # ---------------------------------------------------------------------------
-# UPDATER DEBUG LOG — persists across runs (append mode), written next to the
-# exe so it is easy to find.  Each line is timestamped.
-# Log file: <app_dir>\updater_debug.log
+# UPDATER DEBUG LOG — persists across app cache replacement and pruning.
+# Each line is timestamped. Log file: %APPDATA%\GameInstaller\updater_debug.log
 # ---------------------------------------------------------------------------
+def _updater_log_path() -> str:
+    root = os.environ.get("APPDATA") or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(root, "GameInstaller", "updater_debug.log")
+
+
 def _make_updater_logger() -> logging.Logger:
     """Create (or retrieve) the updater-specific logger.
 
@@ -151,12 +155,8 @@ def _make_updater_logger() -> logging.Logger:
     logger = logging.getLogger("GameInstaller.updater")
     logger.setLevel(logging.DEBUG)
     if not logger.handlers:
-        # app_dir() is not yet defined here, so we compute it inline.
-        if getattr(sys, "frozen", False):
-            _base = os.path.dirname(sys.executable)
-        else:
-            _base = os.path.dirname(os.path.abspath(__file__))
-        _ulog_path = os.path.join(_base, "updater_debug.log")
+        _ulog_path = _updater_log_path()
+        os.makedirs(os.path.dirname(_ulog_path), exist_ok=True)
         _ufh = logging.FileHandler(_ulog_path, mode="a", encoding="utf-8")
         _ufh.setFormatter(
             logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s")
@@ -241,9 +241,12 @@ def _launch_update_bat(new_exe: str, current_exe: str) -> None:
     pid = os.getpid()
     os.makedirs(_prefs_dir(), exist_ok=True)
     status_path = os.path.join(_prefs_dir(), "update-status.txt")
+    log_path = _updater_log_path()
+    _ulog.info("Starting detached updater pid=%s package=%r target=%r status=%r",
+               pid, new_exe, current_exe, status_path)
     fd, bat_path = tempfile.mkstemp(suffix=".bat", prefix="gameupdate_")
     os.close(fd)
-    script = windows_update_script(new_exe, current_exe, pid, status_path)
+    script = windows_update_script(new_exe, current_exe, pid, status_path, log_path)
     with open(bat_path, "w", encoding="utf-8") as fh:
         fh.write(script)
     subprocess.Popen(
@@ -5938,7 +5941,7 @@ class RemoteDiagnosticsDialog(QDialog):
             return build_support_report(
                 self.game, root, executable,
                 include_logs=include_logs,
-                log_paths={"installer": _DEBUG_LOG, "updater": os.path.join(app_dir(), "updater_debug.log")},
+                log_paths={"installer": _DEBUG_LOG, "updater": _updater_log_path()},
             )
 
         dialog = DiagnosticConsentDialog(request.get("game_name", self.game.name), build_report, self)
@@ -5972,7 +5975,7 @@ class AssistanceGrantDialog(QDialog):
     def __init__(self, request, game_name, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Approve remote assistance")
-        self.resize(520, 300)
+        self.resize(600, 390)
         root = QVBoxLayout(self)
         who = request.get("supporter_name", "Your supporter")
         root.addWidget(QLabel(
@@ -5980,9 +5983,10 @@ class AssistanceGrantDialog(QDialog):
             "These permissions are separate from diagnostics. You can disconnect at any time."
         ))
         self.screen = QCheckBox("Allow window titles and one-time screenshots (only after each request approval)")
-        self.commands = QCheckBox("Allow fixed read-only diagnostics (review every request; no shell or PowerShell)")
+        self.commands = QCheckBox("Allow fixed read-only diagnostics (review every request)")
+        self.repair = QCheckBox("Allow PowerShell repair commands (review every exact command; runs with this app's Windows permissions)")
         self.control = QCheckBox("Allow mouse and keyboard input while this window shows Remote control active")
-        for checkbox in (self.screen, self.commands, self.control):
+        for checkbox in (self.screen, self.commands, self.repair, self.control):
             checkbox.setChecked(False)
             root.addWidget(checkbox)
         buttons = QHBoxLayout()
@@ -5995,7 +5999,96 @@ class AssistanceGrantDialog(QDialog):
         root.addLayout(buttons)
 
     def grants(self):
-        return {"screen": self.screen.isChecked(), "commands": self.commands.isChecked(), "control": self.control.isChecked()}
+        return {"screen": self.screen.isChecked(), "commands": self.commands.isChecked(), "repair": self.repair.isChecked(), "control": self.control.isChecked()}
+
+
+class CommandApprovalDialog(QDialog):
+    """Show the exact proposed script before the owner allows it to run."""
+    def __init__(self, command, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Approve PowerShell repair command")
+        self.resize(760, 500)
+        root = QVBoxLayout(self)
+        explanation = QLabel(
+            "Your supporter proposes this PowerShell command. It can read or change files and settings and start programs "
+            "with Game Installer's current Windows permissions. Review the full command before approving. "
+            "This build may already be running as administrator. The command will not bypass UAC or control secure-desktop prompts."
+        )
+        explanation.setWordWrap(True)
+        root.addWidget(explanation)
+        self.command_view = QPlainTextEdit()
+        self.command_view.setReadOnly(True)
+        self.command_view.setPlainText(command)
+        root.addWidget(self.command_view, 1)
+        try:
+            privilege = "Administrator access is active for this app and will apply to the command." if windows_assistance.process_is_elevated() else "This app is running with standard Windows permissions."
+        except Exception:
+            privilege = "Windows could not confirm this app's permission level; review the command carefully."
+        privilege_label = QLabel(privilege)
+        privilege_label.setWordWrap(True)
+        root.addWidget(privilege_label)
+        buttons = QHBoxLayout()
+        approve = QPushButton("Run this command")
+        approve.setObjectName("PrimaryButton")
+        approve.clicked.connect(self.accept)
+        reject = QPushButton("Reject")
+        reject.clicked.connect(self.reject)
+        buttons.addWidget(approve); buttons.addWidget(reject)
+        root.addLayout(buttons)
+
+
+class RemoteCommandWorker(QThread):
+    completed = pyqtSignal(object)
+
+    def __init__(self, command):
+        super().__init__()
+        self.command = command
+        self.cancel_event = threading.Event()
+
+    def cancel(self):
+        self.cancel_event.set()
+
+    def run(self):
+        try:
+            result = windows_assistance.run_approved_command(self.command, cancel_event=self.cancel_event)
+        except Exception as exc:
+            result = {"error": str(exc)[:300]}
+        self.completed.emit(result)
+
+
+class CommandResultReviewDialog(QDialog):
+    """Let the owner inspect output and decide whether the supporter receives it."""
+    def __init__(self, result, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Review PowerShell output")
+        self.resize(760, 500)
+        root = QVBoxLayout(self)
+        elevated = result.get("elevated") is True
+        code = result.get("exit_code")
+        state = "Timed out" if result.get("timed_out") else "Stopped" if result.get("cancelled") else f"Exit code: {code}"
+        privilege = "administrator" if elevated else "standard user"
+        root.addWidget(QLabel(f"{state} · ran with {privilege} permissions. Review the output before sharing it with your supporter."))
+        output = []
+        if result.get("stdout"):
+            output.append("STDOUT\n" + str(result["stdout"]))
+        if result.get("stderr"):
+            output.append("STDERR\n" + str(result["stderr"]))
+        if result.get("error"):
+            output.append("ERROR\n" + str(result["error"]))
+        if result.get("truncated"):
+            output.append("[Output was truncated to the size limit]")
+        self.output_view = QPlainTextEdit()
+        self.output_view.setReadOnly(True)
+        self.output_view.setPlainText("\n\n".join(output) or "The command produced no output.")
+        root.addWidget(self.output_view, 1)
+        buttons = QHBoxLayout()
+        share = QPushButton("Share output")
+        share.setObjectName("PrimaryButton")
+        share.clicked.connect(self.accept)
+        keep_private = QPushButton("Keep private")
+        keep_private.clicked.connect(self.reject)
+        buttons.addWidget(share); buttons.addWidget(keep_private)
+        root.addLayout(buttons)
 
 
 class RemoteAssistanceWorker(QThread):
@@ -6014,7 +6107,7 @@ class RemoteAssistanceWorker(QThread):
         self._stop = threading.Event()
         self._control_paused = threading.Event(); self._control_paused.set()
         self._decisions = Queue()
-        self._grants = {"screen": False, "commands": False, "control": False}
+        self._grants = {"screen": False, "commands": False, "repair": False, "control": False}
         self._synced_pause = None
 
     def respond(self, decision):
@@ -6108,8 +6201,12 @@ class RemoteAssistanceWorker(QThread):
                 elif event.get("type") == "assistance_request":
                     task = event.get("task") or {}
                     is_input = task.get("type") == "input"
+                    is_command = task.get("type") == "command"
                     if is_input and (not self._grants.get("control") or self._control_paused.is_set()):
                         self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], False), "declining input while control is paused")
+                        continue
+                    if is_command and not self._grants.get("repair"):
+                        self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], False), "declining a command without repair permission")
                         continue
                     if not is_input:
                         self.action_requested.emit(event)
@@ -6156,11 +6253,11 @@ class RemoteAssistanceDialog(QDialog):
         super().__init__(parent)
         self.game = game; self.worker = None
         self.setWindowTitle(f"Remote assistance — {game.name}")
-        self.resize(610, 390)
+        self.resize(690, 420)
         root = QVBoxLayout(self)
         intro = QLabel(
-            "Windows only. This is separate from diagnostics-only support. You choose screen sharing, fixed read-only diagnostics, and mouse/keyboard control at pairing. "
-            "Every screen or diagnostic request is shown here before it runs. No shell, PowerShell, UAC bypass, or secure-desktop control is available."
+            "Windows only. This is separate from diagnostics-only support. You choose screen sharing, fixed diagnostics, PowerShell repair commands, and mouse/keyboard control at pairing. "
+            "Every screenshot, diagnostic, and command is shown here for approval. Commands use this app's current Windows permissions; no UAC bypass or secure-desktop control is available."
         )
         intro.setWordWrap(True); intro.setObjectName("SubInfo"); root.addWidget(intro)
         root.addWidget(QLabel("Relay base URL (HTTPS is required for remote services):"))
@@ -6170,13 +6267,16 @@ class RemoteAssistanceDialog(QDialog):
         self.pairing_code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); root.addWidget(self.pairing_code)
         self.access = QLabel("Access: none"); root.addWidget(self.access)
         self.control_status = QLabel("Remote control inactive"); self.control_status.setObjectName("SubInfo"); root.addWidget(self.control_status)
+        self.command_status = QLabel("No repair command running"); self.command_status.setObjectName("SubInfo"); root.addWidget(self.command_status)
         self.status = QLabel("Not connected"); self.status.setWordWrap(True); root.addWidget(self.status)
         row = QHBoxLayout()
         self.start_button = QPushButton("Start assistance session"); self.start_button.setObjectName("PrimaryButton"); self.start_button.clicked.connect(self._start)
+        self.command_thread = None
+        self.stop_command_button = QPushButton("Stop command"); self.stop_command_button.setEnabled(False); self.stop_command_button.clicked.connect(self._stop_command)
         self.pause_button = QPushButton("Pause remote control"); self.pause_button.setEnabled(False); self.pause_button.clicked.connect(self._toggle_control)
         self.disconnect_button = QPushButton("Disconnect"); self.disconnect_button.setEnabled(False); self.disconnect_button.clicked.connect(self._disconnect)
         close = QPushButton("Close"); close.clicked.connect(self.reject)
-        for item in (self.start_button, self.pause_button, self.disconnect_button, close): row.addWidget(item)
+        for item in (self.start_button, self.stop_command_button, self.pause_button, self.disconnect_button, close): row.addWidget(item)
         root.addLayout(row)
 
     def _start(self):
@@ -6199,9 +6299,9 @@ class RemoteAssistanceDialog(QDialog):
     def _pairing_prompt(self, request):
         dialog = AssistanceGrantDialog(request, request.get("game_name", self.game.name), self)
         allowed = dialog.exec() == QDialog.DialogCode.Accepted
-        grants = dialog.grants() if allowed else {"screen": False, "commands": False, "control": False}
+        grants = dialog.grants() if allowed else {"screen": False, "commands": False, "repair": False, "control": False}
         if allowed:
-            self.access.setText("Access enabled: " + ", ".join(name for name, enabled in (("window titles and screenshots", grants["screen"]), ("fixed diagnostics", grants["commands"]), ("mouse and keyboard", grants["control"])) if enabled))
+            self.access.setText("Access enabled: " + ", ".join(name for name, enabled in (("window titles and screenshots", grants["screen"]), ("fixed diagnostics", grants["commands"]), ("approved PowerShell repair commands", grants["repair"]), ("mouse and keyboard", grants["control"])) if enabled))
             if grants["control"]:
                 self.control_status.setText("Remote control active — use Pause now to stop mouse/keyboard input")
                 self.pause_button.setEnabled(True)
@@ -6212,6 +6312,15 @@ class RemoteAssistanceDialog(QDialog):
     def _action_prompt(self, event):
         task = event.get("task", {})
         kind = task.get("type")
+        if kind == "command":
+            dialog = CommandApprovalDialog(str(task.get("command", "")), self)
+            allowed = dialog.exec() == QDialog.DialogCode.Accepted
+            self.worker.respond({"allow": allowed})
+            if not allowed:
+                self.status.setText("PowerShell command rejected; nothing was run.")
+            else:
+                self.command_status.setText("Owner-approved command is running…")
+            return
         if kind == "screenshot":
             window_id = str(task.get("window_id") or "")
             if window_id:
@@ -6237,6 +6346,16 @@ class RemoteAssistanceDialog(QDialog):
     def _execute_action(self, request_id, task):
         try:
             kind = task.get("type")
+            if kind == "command":
+                if self.command_thread and self.command_thread.isRunning():
+                    self.worker.respond({"result": {"error": "Another command is still running"}})
+                    return
+                self.command_status.setText("Running owner-approved PowerShell command… Disconnect to stop it.")
+                self.command_thread = RemoteCommandWorker(task.get("command", ""))
+                self.command_thread.completed.connect(self._command_finished)
+                self.command_thread.start()
+                self.stop_command_button.setEnabled(True)
+                return
             if kind == "windows": result = {"windows": windows_assistance.list_visible_windows()}
             elif kind == "screenshot":
                 data = windows_assistance.capture_screenshot(task.get("window_id", ""))
@@ -6253,6 +6372,30 @@ class RemoteAssistanceDialog(QDialog):
             result = {"error": str(exc)[:300]}
         self.worker.respond({"result": result})
 
+    def _command_finished(self, result):
+        self.stop_command_button.setEnabled(False)
+        if isinstance(result, dict) and result.get("timed_out"):
+            self.command_status.setText("PowerShell command timed out after 35 seconds.")
+        elif isinstance(result, dict) and result.get("cancelled"):
+            self.command_status.setText("PowerShell process stopped; review whether to share any output.")
+        elif isinstance(result, dict) and result.get("error"):
+            self.command_status.setText("PowerShell command failed to start or run.")
+        else:
+            privilege = "administrator" if isinstance(result, dict) and result.get("elevated") else "standard user"
+            self.command_status.setText(f"Approved command finished ({privilege}); review its output before sharing.")
+        if self.worker and self.worker.isRunning():
+            review = CommandResultReviewDialog(result, self)
+            if review.exec() == QDialog.DialogCode.Accepted:
+                self.worker.respond({"result": result})
+            else:
+                self.worker.respond({"result": {"error": "The device owner chose not to share command output"}})
+
+    def _stop_command(self):
+        if self.command_thread and self.command_thread.isRunning():
+            self.command_thread.cancel()
+            self.stop_command_button.setEnabled(False)
+            self.command_status.setText("Stopping the approved PowerShell command…")
+
     def _toggle_control(self):
         if not self.worker: return
         paused = not self.worker._control_paused.is_set()
@@ -6265,11 +6408,14 @@ class RemoteAssistanceDialog(QDialog):
         self.control_status.setText("Remote control paused by the supporter. You can resume it or disconnect.")
 
     def _disconnect(self):
+        if self.command_thread and self.command_thread.isRunning():
+            self.command_thread.cancel()
+            self.stop_command_button.setEnabled(False)
         if self.worker and self.worker.isRunning():
             self.worker.stop(); self.disconnect_button.setEnabled(False); self.status.setText("Disconnecting and revoking device access…")
 
     def _finished(self):
-        self.start_button.setEnabled(True); self.relay_url.setEnabled(True); self.disconnect_button.setEnabled(False); self.pause_button.setEnabled(False)
+        self.start_button.setEnabled(True); self.relay_url.setEnabled(True); self.disconnect_button.setEnabled(False); self.pause_button.setEnabled(False); self.stop_command_button.setEnabled(False)
 
     def closeEvent(self, event):
         self._disconnect()
@@ -6279,6 +6425,9 @@ class RemoteAssistanceDialog(QDialog):
                 self.status.setText("Waiting for the relay to confirm disconnect…")
                 self.worker.finished.connect(self.close)
                 return
+        if self.command_thread and self.command_thread.isRunning():
+            self.command_thread.cancel()
+            self.command_thread.wait(3_000)
         super().closeEvent(event)
 
 
@@ -6341,7 +6490,7 @@ class SupportReportDialog(QDialog):
             executable = game_launch_executable(root, self.game)
         log_paths = {
             "installer": _DEBUG_LOG,
-            "updater": os.path.join(app_dir(), "updater_debug.log"),
+            "updater": _updater_log_path(),
         }
         report = build_support_report(
             self.game, root, executable,
@@ -6405,9 +6554,9 @@ class MainWindow(QMainWindow):
         outer.addWidget(self._build_header())
         self._update_restart_status = consume_update_status()
         if self._update_restart_status == "installed":
-            self.check_updates_btn.setToolTip("The update was installed and Game Installer restarted successfully.")
+            self.check_updates_btn.setToolTip("The updated launcher was installed and a restart was requested.")
         elif self._update_restart_status == "failed":
-            self.check_updates_btn.setToolTip("The update could not be applied; the previous app was reopened. Click to retry or open the release page.")
+            self.check_updates_btn.setToolTip("The update could not be applied; a restart of the previous app was requested. Click to retry or open the release page.")
 
         self.stack = AnimatedStack()
         outer.addWidget(self.stack, 1)
@@ -6482,9 +6631,9 @@ class MainWindow(QMainWindow):
             self._update_notice.release = update
             if update is None:
                 if self._update_restart_status == "installed":
-                    self.check_updates_btn.setToolTip("The update was installed and Game Installer restarted successfully.")
+                    self.check_updates_btn.setToolTip("The updated launcher was installed and a restart was requested.")
                 elif self._update_restart_status == "failed":
-                    self.check_updates_btn.setToolTip("The update could not be applied; the previous app was reopened. Click to retry or open the release page.")
+                    self.check_updates_btn.setToolTip("The update could not be applied; a restart of the previous app was requested. Click to retry or open the release page.")
                 else:
                     self.check_updates_btn.setToolTip("No compatible update is available.")
             else:

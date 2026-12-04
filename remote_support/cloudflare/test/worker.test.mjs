@@ -205,6 +205,7 @@ test("OAuth auth, resource challenge, and owner isolation reject unauthorized su
   assert.equal(wrongOwner.status, 401);
   const diagnosticTools = await post("/mcp", { jsonrpc: "2.0", id: 3, method: "tools/list" }, await accessToken());
   assert.equal(diagnosticTools.result.tools.some((item) => item.name === "send_remote_input"), false);
+  assert.equal(diagnosticTools.result.tools.some((item) => item.name === "run_remote_command"), false);
   await assert.rejects(() => post("/v1/device/poll", { pairing_code: "bad-pairing-code-123456" }), { status: 401 });
 });
 
@@ -248,7 +249,7 @@ test("remote assistance requires its own OAuth scope, an assistance pairing, and
   const pairEvent = (await pending.poll()).event;
   assert.equal(pairEvent.session_mode, "assistance");
   const deviceToken = base64url(crypto.getRandomValues(new Uint8Array(32)));
-  await pending.decidePairing(pairEvent.request_id, true, deviceToken, { screen: false, commands: true, control: true });
+  await pending.decidePairing(pairEvent.request_id, true, deviceToken, { screen: false, commands: true, repair: true, control: true });
   const device = new DeviceClient(); device.deviceToken = deviceToken;
   const bothScopes = accessToken(ownerSubject, "game-support:diagnostics game-support:remote-assist");
   await assert.rejects(() => tool("request_diagnostics", { device_id: pairing.device_id }, bothScopes), /diagnostics-only session/);
@@ -270,6 +271,20 @@ test("remote assistance requires its own OAuth scope, an assistance pairing, and
   assert.deepEqual(await tool("get_remote_assistance_result", { request_id: task.request_id }, assistanceToken), { status: "ready", result: { os: "Windows test" } });
   assert.equal((await tool("get_remote_assistance_result", { request_id: task.request_id }, assistanceToken)).status, "read");
   await assert.rejects(() => tool("run_remote_diagnostic", { device_id: pairing.device_id, operation: "powershell" }, assistanceToken), /not enabled/);
+  await assert.rejects(() => tool("run_remote_command", { device_id: pairing.device_id, command: "Write-Output blocked" }, diagnosticsOnlyToken), /remote-assist permission is required/);
+
+  const commandText = "Get-Process | Select-Object -First 3 Name, Id";
+  const command = await tool("run_remote_command", { device_id: pairing.device_id, command: commandText }, assistanceToken);
+  const commandEvent = (await device.poll()).event;
+  assert.equal(commandEvent.task.type, "command");
+  assert.equal(commandEvent.task.command, commandText);
+  await assert.rejects(() => device.assistanceResult(command.request_id, { stdout: "unauthorized" }), /has not approved/);
+  await device.assistanceDecision(command.request_id, true);
+  const commandResult = { exit_code: 0, stdout: "powershell test output", stderr: "", truncated: false, timed_out: false, elevated: false };
+  await device.assistanceResult(command.request_id, commandResult);
+  assert.deepEqual(await tool("get_remote_assistance_result", { request_id: command.request_id }, assistanceToken), { status: "ready", result: commandResult });
+  await assert.rejects(() => tool("run_remote_command", { device_id: pairing.device_id, command: "  " }, assistanceToken), /invalid/);
+  await assert.rejects(() => tool("run_remote_command", { device_id: pairing.device_id, command: "x".repeat(4001) }, assistanceToken), /invalid/);
 });
 
 test("remote assistance owner rejection, pause, disconnect, and expiry revoke actions and results", async () => {
@@ -279,12 +294,18 @@ test("remote assistance owner rejection, pause, disconnect, and expiry revoke ac
   await tool("pair_device", { pairing_code: pairing.pairing_code }, assistanceToken);
   const event = (await pending.poll()).event;
   const deviceToken = base64url(crypto.getRandomValues(new Uint8Array(32)));
-  await pending.decidePairing(event.request_id, true, deviceToken, { screen: true, commands: true, control: true });
+  await pending.decidePairing(event.request_id, true, deviceToken, { screen: true, commands: true, repair: true, control: true });
   const device = new DeviceClient(); device.deviceToken = deviceToken;
   const task = await tool("list_remote_windows", { device_id: pairing.device_id }, assistanceToken);
   const approval = (await device.poll()).event;
   await device.assistanceDecision(approval.request_id, false);
   assert.equal((await tool("get_remote_assistance_result", { request_id: task.request_id }, assistanceToken)).status, "rejected");
+
+  const rejectedCommand = await tool("run_remote_command", { device_id: pairing.device_id, command: "Remove-Item test.txt" }, assistanceToken);
+  const rejectedEvent = (await device.poll()).event;
+  assert.equal(rejectedEvent.task.command, "Remove-Item test.txt");
+  await device.assistanceDecision(rejectedCommand.request_id, false);
+  assert.equal((await tool("get_remote_assistance_result", { request_id: rejectedCommand.request_id }, assistanceToken)).status, "rejected");
 
   await tool("pause_remote_control", { device_id: pairing.device_id }, assistanceToken);
   await assert.rejects(() => tool("send_remote_input", { device_id: pairing.device_id, action: "key", key: "ENTER" }, assistanceToken), /paused/);
@@ -299,7 +320,7 @@ test("remote assistance owner rejection, pause, disconnect, and expiry revoke ac
   await tool("pair_device", { pairing_code: pairing3.pairing_code }, assistanceToken);
   const event3 = (await pending3.poll()).event;
   const token3 = base64url(crypto.getRandomValues(new Uint8Array(32)));
-  await pending3.decidePairing(event3.request_id, true, token3, { screen: true, commands: true, control: true });
+  await pending3.decidePairing(event3.request_id, true, token3, { screen: true, commands: true, repair: true, control: true });
   const task3 = await tool("list_remote_windows", { device_id: pairing3.device_id }, assistanceToken);
   currentTime += 60_001;
   await broker.alarm();

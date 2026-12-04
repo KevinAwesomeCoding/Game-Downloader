@@ -129,6 +129,9 @@ class RelayClient:
     def supporter_run_diagnostic(self, device_id, operation):
         return self.supporter_call("run_remote_diagnostic", {"device_id": device_id, "operation": operation})
 
+    def supporter_run_command(self, device_id, command):
+        return self.supporter_call("run_remote_command", {"device_id": device_id, "command": command})
+
     def supporter_input(self, device_id, action, **parameters):
         return self.supporter_call("send_remote_input", {"device_id": device_id, "action": action, **parameters})
 

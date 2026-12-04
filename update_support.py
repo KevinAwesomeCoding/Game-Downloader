@@ -216,8 +216,11 @@ def download_verified_file(url: str, destination: str, expected_sha256: str,
         raise
 
 
-def windows_update_script(new_exe: str, current_exe: str, pid: int, status_file: str) -> str:
-    """Build a deferred updater that waits for every process locking current_exe."""
+def windows_update_script(new_exe: str, current_exe: str, pid: int, status_file: str,
+                          log_file: str | None = None) -> str:
+    """Build a deferred updater that records each stage outside the app cache."""
+    if log_file is None:
+        log_file = status_file + ".log"
     target = current_exe.replace("'", "''")
     wait_script = f"""
 $target = [System.IO.Path]::GetFullPath('{target}')
@@ -249,28 +252,39 @@ exit 1
     return (
         "@echo off\n"
         "chcp 65001 >nul\n"
+        f'echo [%date% %time%] Update started. pid={pid} target="{current_exe}" package="{new_exe}" >> "{log_file}"\n'
+        'set "UPDATE_PHASE=wait-for-app-exit"\n'
         f'powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded_wait_script} >NUL 2>&1\n'
-        'if errorlevel 1 goto update_failed\n'
-        f'if not exist "{new_exe}" goto update_failed\n'
+        'set "UPDATE_ERROR=%errorlevel%"\n'
+        'if not "%UPDATE_ERROR%"=="0" goto update_failed\n'
+        f'if not exist "{new_exe}" (set "UPDATE_ERROR=1" & goto update_failed)\n'
+        'set "UPDATE_PHASE=replace-launcher"\n'
         'set "attempt=0"\n'
         ':replace_update\n'
         f'move /y "{new_exe}" "{current_exe}" >NUL\n'
         'if not errorlevel 1 goto update_installed\n'
         'set /a attempt+=1 >NUL\n'
+        'set "UPDATE_ERROR=1"\n'
         'if %attempt% geq 30 goto update_failed\n'
         'timeout /t 1 /nobreak >NUL\n'
         'goto replace_update\n'
         ':update_installed\n'
-        f'if not exist "{current_exe}" goto update_failed\n'
+        f'if not exist "{current_exe}" (set "UPDATE_ERROR=1" & goto update_failed)\n'
+        'set "UPDATE_PHASE=launch-updated-app"\n'
         'set "PYINSTALLER_RESET_ENVIRONMENT=1"\n'
         f'start "" "{current_exe}"\n'
+        'set "UPDATE_ERROR=%errorlevel%"\n'
+        'if not "%UPDATE_ERROR%"=="0" goto update_failed\n'
+        f'echo [%date% %time%] Updated launcher installed; restart command issued. >> "{log_file}"\n'
         f'echo installed>"{status_file}"\n'
         'del "%~f0"\n'
         'exit /b 0\n'
         ':update_failed\n'
+        f'echo [%date% %time%] Update failed during %UPDATE_PHASE% with errorlevel %UPDATE_ERROR%. >> "{log_file}"\n'
         f'echo failed>"{status_file}"\n'
         'set "PYINSTALLER_RESET_ENVIRONMENT=1"\n'
         f'if exist "{current_exe}" start "" "{current_exe}"\n'
+        f'echo [%date% %time%] Previous launcher restart command issued. >> "{log_file}"\n'
         'del "%~f0"\n'
         'exit /b 1\n'
     )

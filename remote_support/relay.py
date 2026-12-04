@@ -31,6 +31,7 @@ TOOL_DEFINITIONS = [
     {"name": "list_remote_windows", "description": "Request a locally approved list of visible windows in a remote-assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
     {"name": "capture_remote_screen", "description": "Request one locally approved screenshot from a remote-assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "window_id": {"type": "string"}}, "required": ["device_id"]}},
     {"name": "run_remote_diagnostic", "description": "Request one fixed diagnostic operation after local approval.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "operation": {"type": "string", "enum": ["system_summary", "visible_windows", "running_processes"]}}, "required": ["device_id", "operation"]}},
+    {"name": "run_remote_command", "description": "Propose one PowerShell command to the device owner. After they approve the exact command, it runs with Game Installer's current Windows permissions (which may be administrator); each command needs separate approval.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "command": {"type": "string", "minLength": 1, "maxLength": 4000}}, "required": ["device_id", "command"]}},
     {"name": "send_remote_input", "description": "Send one bounded input action while device owner has enabled active control.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "action": {"type": "string", "enum": ["click", "move", "scroll", "key", "text"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "delta": {"type": "integer"}, "key": {"type": "string"}, "text": {"type": "string"}}, "required": ["device_id", "action"]}},
     {"name": "get_remote_assistance_result", "description": "Retrieve a one-time assistance result.", "inputSchema": {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}},
     {"name": "pause_remote_control", "description": "Pause input for an assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
@@ -98,7 +99,7 @@ class RelayState:
                 "status": "pairing", "pairing_code": code, "pairing_request_id": None,
                 "token_hash": None, "created_at": self.clock(),
                 "last_seen": self.clock(), "pending_request": None, "session_mode": session_mode,
-                "grants": {"screen": False, "commands": False, "control": False}, "control_paused": True,
+                "grants": {"screen": False, "commands": False, "repair": False, "control": False}, "control_paused": True,
             }
             self.pairing_codes[code] = {"device_id": device_id, "created_at": self.clock()}
             return {"device_id": device_id, "pairing_code": code, "expires_in_seconds": PAIR_TTL}
@@ -169,6 +170,7 @@ class RelayState:
             device.update({"status": "active", "token_hash": token_hash, "pairing_code": None, "last_seen": self.clock(),
                            "grants": {"screen": bool(grants.get("screen")) if device.get("session_mode") == "assistance" else False,
                                       "commands": bool(grants.get("commands")) if device.get("session_mode") == "assistance" else False,
+                                      "repair": bool(grants.get("repair")) if device.get("session_mode") == "assistance" else False,
                                       "control": bool(grants.get("control")) if device.get("session_mode") == "assistance" else False},
                            "control_paused": not bool(grants.get("control"))})
             return {"status": "active"}
@@ -268,6 +270,7 @@ class RelayState:
             grants = device.get("grants", {})
             if task.get("type") in ("windows", "screenshot") and not grants.get("screen"): raise ValueError("Screen sharing is not enabled")
             if task.get("type") == "diagnostic" and (not grants.get("commands") or task.get("operation") not in ("system_summary", "visible_windows", "running_processes")): raise ValueError("Diagnostic operation is not enabled")
+            if task.get("type") == "command" and (not grants.get("repair") or not isinstance(task.get("command"), str) or not task["command"].strip() or len(task["command"]) > 4000 or "\x00" in task["command"]): raise ValueError("Approved repair commands are not enabled or the command is invalid")
             if task.get("type") == "input" and (not grants.get("control") or device.get("control_paused")): raise ValueError("Remote control is paused or disabled")
             if device.get("pending_request"): raise ValueError("Another assistance action is pending")
             request_id = secrets.token_urlsafe(16)
@@ -287,6 +290,7 @@ class RelayState:
                 request["status"] = "rejected"; device["pending_request"] = None
                 return {"status": "rejected"}
             if request["task"].get("type") == "input" and (not device.get("grants", {}).get("control") or device.get("control_paused")): raise ValueError("Interactive control is not active")
+            if request["task"].get("type") == "command" and not device.get("grants", {}).get("repair"): raise ValueError("Repair commands are not enabled")
             request["status"] = "approved"
             return {"status": "approved", "task": request["task"]}
 
@@ -384,6 +388,7 @@ class RelayState:
         if name == "list_remote_windows": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "windows"})
         if name == "capture_remote_screen": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "screenshot", "window_id": str(arguments.get("window_id", ""))})
         if name == "run_remote_diagnostic": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "diagnostic", "operation": arguments.get("operation")})
+        if name == "run_remote_command": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "command", "command": arguments.get("command")})
         if name == "send_remote_input": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "input", **arguments})
         if name == "get_remote_assistance_result": return self.supporter_get_assistance(str(arguments.get("request_id", "")))
         if name == "pause_remote_control":

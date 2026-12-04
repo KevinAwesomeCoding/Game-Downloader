@@ -15,7 +15,8 @@ const TOOLS = [
   { name: "end_diagnostics_session", description: "End one of this supporter's active diagnostic sessions.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
   { name: "list_remote_windows", description: "Request a one-time list of visible windows from a separately approved remote-assistance session.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
   { name: "capture_remote_screen", description: "Request one screenshot after the device owner enabled screen sharing. Supply a visible window id from list_remote_windows, or omit for the primary screen.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, window_id: { type: "string", pattern: "^[0-9]{1,20}$" } }, required: ["device_id"] } },
-  { name: "run_remote_diagnostic", description: "Request one fixed, read-only diagnostic operation. The device owner reviews every request; arbitrary commands are not accepted.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, operation: { type: "string", enum: ["system_summary", "visible_windows", "running_processes"] } }, required: ["device_id", "operation"] } },
+  { name: "run_remote_diagnostic", description: "Request one fixed, read-only diagnostic operation after local approval.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, operation: { type: "string", enum: ["system_summary", "visible_windows", "running_processes"] } }, required: ["device_id", "operation"] } },
+  { name: "run_remote_command", description: "Propose one PowerShell command to the device owner. After they approve the exact command, it runs with Game Installer's current Windows permissions (which may be administrator); every command requires separate approval.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, command: { type: "string", minLength: 1, maxLength: 4000 } }, required: ["device_id", "command"] } },
   { name: "send_remote_input", description: "Send one bounded mouse or keyboard action while the owner has explicitly enabled interactive control. Actions stop immediately when the owner pauses or disconnects.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, action: { type: "string", enum: ["click", "move", "scroll", "key", "text"] }, x: { type: "integer", minimum: 0, maximum: 10000 }, y: { type: "integer", minimum: 0, maximum: 10000 }, delta: { type: "integer", minimum: -1200, maximum: 1200 }, key: { type: "string", enum: ["ENTER", "ESC", "TAB", "SPACE", "BACKSPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END", "CTRL+L", "CTRL+C", "CTRL+V"] }, text: { type: "string", maxLength: 200 } }, required: ["device_id", "action"] } },
   { name: "get_remote_assistance_result", description: "Check or retrieve a one-time assistance action result; results expire after one minute.", inputSchema: { type: "object", properties: { request_id: { type: "string" } }, required: ["request_id"] } },
   { name: "pause_remote_control", description: "Pause remote mouse and keyboard input on an active assistance session. The device owner can also pause locally at any time.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
@@ -191,7 +192,7 @@ export class SupportBroker {
       return json({ jsonrpc: "2.0", id, result: { protocolVersion: MCP_VERSION, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "game-installer-support", version: "1.1.0" } } });
     }
     if (message.method === "tools/list") {
-      const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "send_remote_input", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
+      const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "run_remote_command", "send_remote_input", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
       const hasDiagnostics = supporter.scopes.includes("game-support:diagnostics");
       const hasAssistance = supporter.scopes.includes("game-support:remote-assist");
       const tools = TOOLS.filter((tool) => tool.name === "pair_device" || tool.name === "list_devices" ||
@@ -212,7 +213,7 @@ export class SupportBroker {
   }
 
   async callTool(supporter, name, args) {
-    const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "send_remote_input", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
+    const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "run_remote_command", "send_remote_input", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
     const requiredScope = assistanceTools.has(name) ? "game-support:remote-assist" : "game-support:diagnostics";
     const pairingOrListing = name === "pair_device" || name === "list_devices";
     if (pairingOrListing ? !supporter.scopes.some((scope) => ["game-support:diagnostics", "game-support:remote-assist"].includes(scope)) : !supporter.scopes.includes(requiredScope)) throw new HttpError(403, `The ${requiredScope} permission is required`);
@@ -225,6 +226,7 @@ export class SupportBroker {
       case "list_remote_windows": return this.createAssistanceTask(supporter, args.device_id, { type: "windows" });
       case "capture_remote_screen": return this.createAssistanceTask(supporter, args.device_id, { type: "screenshot", window_id: args.window_id || "" });
       case "run_remote_diagnostic": return this.createAssistanceTask(supporter, args.device_id, { type: "diagnostic", operation: args.operation });
+      case "run_remote_command": return this.createAssistanceTask(supporter, args.device_id, { type: "command", command: args.command });
       case "send_remote_input": return this.createAssistanceTask(supporter, args.device_id, { type: "input", action: args.action, x: args.x, y: args.y, delta: args.delta, key: args.key, text: args.text });
       case "get_remote_assistance_result": return this.getAssistanceResult(supporter, args.request_id);
       case "pause_remote_control": return this.pauseRemoteControl(supporter, args.device_id);
@@ -260,7 +262,7 @@ export class SupportBroker {
     const codeHash = await sha256(code);
     const now = this.now();
     await this.storage.put(`device:${deviceId}`, {
-      device_id: deviceId, game_id: gameId, game_name: gameName, session_mode: sessionMode, grants: { screen: false, commands: false, control: false }, control_paused: true, status: "pairing",
+      device_id: deviceId, game_id: gameId, game_name: gameName, session_mode: sessionMode, grants: { screen: false, commands: false, repair: false, control: false }, control_paused: true, status: "pairing",
       pair_hash: codeHash, pair_expires_at: now + PAIR_TTL_MS, pairing_request_id: null,
       token_hash: null, owner_sub: null, owner_name: null, created_at: now,
       last_seen: now, session_expires_at: null, pending_request: null,
@@ -380,8 +382,8 @@ export class SupportBroker {
     device.status = "active";
     const grants = body.grants && typeof body.grants === "object" ? body.grants : {};
     device.grants = device.session_mode === "assistance" ? {
-      screen: grants.screen === true, commands: grants.commands === true, control: grants.control === true,
-    } : { screen: false, commands: false, control: false };
+      screen: grants.screen === true, commands: grants.commands === true, repair: grants.repair === true, control: grants.control === true,
+    } : { screen: false, commands: false, repair: false, control: false };
     device.control_paused = true;
     device.pair_hash = null;
     device.pair_expires_at = null;
@@ -517,6 +519,7 @@ export class SupportBroker {
     if (task.type === "windows" && !device.grants.screen) throw new HttpError(403, "The device owner has not enabled window sharing");
     if (task.type === "screenshot" && !device.grants.screen) throw new HttpError(403, "The device owner has not enabled screen sharing");
     if (task.type === "diagnostic" && (!device.grants.commands || !["system_summary", "visible_windows", "running_processes"].includes(task.operation))) throw new HttpError(403, "This diagnostic operation is not enabled for the session");
+    if (task.type === "command" && (!device.grants.repair || typeof task.command !== "string" || !task.command.trim() || task.command.length > 4000 || task.command.includes("\0"))) throw new HttpError(403, "Approved repair commands are not enabled or the command is invalid");
     if (task.type === "input" && !device.grants.control) throw new HttpError(403, "The device owner has not enabled interactive control");
     if (task.type === "screenshot" && task.window_id && !/^\d{1,20}$/.test(task.window_id)) throw new HttpError(400, "Window id is invalid");
     if (task.type === "input" && !["click", "move", "scroll", "key", "text"].includes(task.action)) throw new HttpError(400, "Input action is not supported");
@@ -551,6 +554,7 @@ export class SupportBroker {
     if (request.task.type === "input" && (!device.grants.control || device.control_paused)) throw new HttpError(403, "Interactive control is not active");
     if (["windows", "screenshot"].includes(request.task.type) && !device.grants.screen) throw new HttpError(403, "Screen sharing is not enabled");
     if (request.task.type === "diagnostic" && !device.grants.commands) throw new HttpError(403, "Diagnostic operations are not enabled");
+    if (request.task.type === "command" && !device.grants.repair) throw new HttpError(403, "Repair commands are not enabled");
     request.status = "approved";
     await this.storage.put(`assistance:${request.request_id}`, request);
     return { status: "approved", task: request.task };

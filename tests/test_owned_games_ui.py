@@ -1,5 +1,7 @@
 import os
+import shutil
 import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -20,6 +22,7 @@ from main import (Game, GameCard, GdkSetupWorker, MainWindow, RemoteDiagnosticsD
                   AssistanceGrantDialog, artwork_accent)
 from remote_support.client import RelayClient
 from remote_support.relay import RelayState, make_handler
+from remote_support import windows_assistance
 
 
 class OwnedGamesTests(unittest.TestCase):
@@ -43,6 +46,63 @@ class OwnedGamesTests(unittest.TestCase):
             self.window = MainWindow()
         self.addCleanup(self.window.close)
         self.window._current_games = [self.game]
+
+    @unittest.skipUnless(shutil.which("pwsh.exe") or shutil.which("powershell.exe") or shutil.which("powershell"), "PowerShell is unavailable")
+    def test_approved_command_can_be_stopped(self):
+        cancelled = threading.Event()
+        results = []
+        runner = threading.Thread(target=lambda: results.append(windows_assistance.run_approved_command("Start-Sleep -Seconds 20", cancel_event=cancelled)))
+        started = time.monotonic()
+        runner.start(); time.sleep(0.3); cancelled.set(); runner.join(5)
+        self.assertFalse(runner.is_alive(), "disconnect should stop the active PowerShell process")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(results[0]["cancelled"])
+
+    @unittest.skipUnless(shutil.which("pwsh.exe") or shutil.which("powershell.exe") or shutil.which("powershell"), "PowerShell is unavailable")
+    def test_stopping_approved_command_terminates_child_process(self):
+        cancelled = threading.Event()
+        results = []
+        script = (
+            "$child = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') "
+            "-ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 30') "
+            "-PassThru -WindowStyle Hidden; "
+            "Write-Output ('CHILD_PID=' + $child.Id); Start-Sleep -Seconds 30"
+        )
+        runner = threading.Thread(target=lambda: results.append(windows_assistance.run_approved_command(script, cancel_event=cancelled)))
+        runner.start()
+        deadline = time.monotonic() + 10
+        child_pid = None
+        while time.monotonic() < deadline:
+            if results:
+                break
+            # The child PID is written after Start-Process returns; ask the
+            # command only after it has had time to start and emit the line.
+            time.sleep(0.1)
+            if runner.is_alive() and time.monotonic() - deadline > -8:
+                # Cancellation is safe even if PowerShell startup is slower;
+                # output is captured from the bounded result afterward.
+                cancelled.set()
+                break
+        runner.join(8)
+        self.assertFalse(runner.is_alive(), "disconnect should stop the command and its child")
+        self.assertTrue(results[0]["cancelled"])
+        for line in results[0]["stdout"].splitlines():
+            if line.startswith("CHILD_PID=") and line.partition("=")[2].isdigit():
+                child_pid = int(line.partition("=")[2])
+                break
+        self.assertIsNotNone(child_pid, f"PowerShell did not report a child PID: {results[0]}")
+        processes = subprocess.run(
+            [shutil.which("tasklist.exe") or "tasklist.exe", "/FI", f"PID eq {child_pid}", "/NH"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertNotIn(str(child_pid), processes.stdout, "the child process should have exited")
+
+    @unittest.skipUnless(shutil.which("pwsh.exe") or shutil.which("powershell.exe") or shutil.which("powershell"), "PowerShell is unavailable")
+    def test_approved_command_output_is_bounded_while_streaming(self):
+        result = windows_assistance.run_approved_command("$line = 'x' * 10000; 1..100 | ForEach-Object { Write-Output $line }")
+        self.assertTrue(result["truncated"])
+        self.assertLessEqual(len(result["stdout"]), windows_assistance.MAX_COMMAND_OUTPUT_CHARS)
+        self.assertLessEqual(len(result["stderr"]), windows_assistance.MAX_COMMAND_OUTPUT_CHARS)
 
     def run_move(self):
         with patch("main.default_game_directory", return_value=str(self.source)), \
@@ -238,6 +298,7 @@ class OwnedGamesTests(unittest.TestCase):
         grants = AssistanceGrantDialog({"supporter_name": "Kevin"}, self.game.name)
         self.assertFalse(grants.screen.isChecked())
         self.assertFalse(grants.commands.isChecked())
+        self.assertFalse(grants.repair.isChecked())
         self.assertFalse(grants.control.isChecked())
         dialog = RemoteAssistanceDialog(self.game)
         worker = RemoteAssistanceWorker(RelayClient("http://127.0.0.1:8765"), self.game)
@@ -264,7 +325,7 @@ class OwnedGamesTests(unittest.TestCase):
         class ApprovedGrant:
             def __init__(self, *_args): pass
             def exec(self): return QDialog.DialogCode.Accepted
-            def grants(self): return {"screen": False, "commands": True, "control": False}
+            def grants(self): return {"screen": False, "commands": True, "repair": True, "control": False}
 
         with patch("main.AssistanceGrantDialog", ApprovedGrant), \
              patch("main.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
@@ -284,6 +345,7 @@ class OwnedGamesTests(unittest.TestCase):
             self.assertEqual(len(devices), 1)
             self.assertEqual(devices[0]["session_mode"], "assistance")
             self.assertTrue(devices[0]["grants"]["commands"])
+            self.assertTrue(devices[0]["grants"]["repair"])
             with self.assertRaisesRegex(RuntimeError, "Screen sharing is not enabled"):
                 supporter.supporter_list_windows(devices[0]["device_id"])
 
@@ -299,6 +361,51 @@ class OwnedGamesTests(unittest.TestCase):
             self.assertIsNotNone(result)
             self.assertIn("Windows", result["os"])
             self.assertIn("memory_total_gb", result)
+
+            if shutil.which("pwsh.exe") or shutil.which("powershell.exe") or shutil.which("powershell"):
+                command = "Write-Output 'GI_REMOTE_APPROVED_COMMAND_OK'"
+                request = supporter.supporter_run_command(devices[0]["device_id"], command)
+                accepted_commands = []
+
+                class ApprovedCommand:
+                    def __init__(self, proposed, *_args): accepted_commands.append(proposed)
+                    def exec(self): return QDialog.DialogCode.Accepted
+
+                reviewed_results = []
+
+                class ApprovedResultReview:
+                    def __init__(self, proposed, *_args): reviewed_results.append(proposed)
+                    def exec(self): return QDialog.DialogCode.Accepted
+
+                command_result = None
+                deadline = time.monotonic() + 12
+                with patch("main.CommandApprovalDialog", ApprovedCommand), patch("main.CommandResultReviewDialog", ApprovedResultReview):
+                    while time.monotonic() < deadline:
+                        self.app.processEvents(); answer = supporter.supporter_get_assistance_result(request["request_id"])
+                        if answer["status"] == "ready": command_result = answer["result"]; break
+                        time.sleep(0.02)
+                self.assertEqual(accepted_commands, [command])
+                self.assertIsNotNone(command_result)
+                self.assertIn("GI_REMOTE_APPROVED_COMMAND_OK", command_result["stdout"])
+                self.assertEqual(command_result["exit_code"], 0)
+                self.assertEqual(reviewed_results, [command_result])
+
+                private_command = "Write-Output 'GI_PRIVATE_COMMAND_OUTPUT'"
+                private_request = supporter.supporter_run_command(devices[0]["device_id"], private_command)
+
+                class RejectResultReview:
+                    def __init__(self, proposed, *_args): self.proposed = proposed
+                    def exec(self): return QDialog.DialogCode.Rejected
+
+                private_result = None
+                deadline = time.monotonic() + 12
+                with patch("main.CommandApprovalDialog", ApprovedCommand), patch("main.CommandResultReviewDialog", RejectResultReview):
+                    while time.monotonic() < deadline:
+                        self.app.processEvents(); answer = supporter.supporter_get_assistance_result(private_request["request_id"])
+                        if answer["status"] == "ready": private_result = answer["result"]; break
+                        time.sleep(0.02)
+                self.assertEqual(accepted_commands[-1], private_command)
+                self.assertEqual(private_result, {"error": "The device owner chose not to share command output"})
 
             dialog._disconnect()
             deadline = time.monotonic() + 5

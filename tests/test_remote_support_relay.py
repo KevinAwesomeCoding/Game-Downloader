@@ -105,13 +105,14 @@ class RemoteSupportRelayTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("User-agent"), "GameInstaller-RemoteDiagnostics/1.0")
 
-    def test_mcp_exposes_only_fixed_diagnostics_tools(self):
+    def test_mcp_exposes_only_authenticated_support_tools(self):
         response = self.supporter.mcp_list_tools()
         tools = response["result"]["tools"]
         self.assertEqual(
             {tool["name"] for tool in tools},
             {"pair_device", "list_devices", "request_diagnostics", "get_diagnostics", "end_diagnostics_session",
              "list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "send_remote_input",
+             "run_remote_command",
              "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"},
         )
 
@@ -148,6 +149,8 @@ class RemoteSupportRelayTests(unittest.TestCase):
         self.assertEqual(self.supporter.supporter_get_assistance_result(request["request_id"])["status"], "read")
         with self.assertRaisesRegex(RuntimeError, "not enabled"):
             self.supporter.supporter_run_diagnostic(pairing["device_id"], "arbitrary_shell")
+        with self.assertRaisesRegex(RuntimeError, "not enabled|not enabled or the command is invalid"):
+            self.supporter.supporter_run_command(pairing["device_id"], "Write-Output no-grant")
 
 
 if __name__ == "__main__":
