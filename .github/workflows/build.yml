@@ -8,6 +8,8 @@ on:
     branches: [main, 'codex/**']
     paths:
       - 'main.py'
+      - 'support_diagnostics.py'
+      - 'remote_support/**'
       - 'requirements.txt'
       - 'download_support.py'
       - 'update_support.py'
@@ -33,6 +35,8 @@ on:
     branches: [main]
     paths:
       - 'main.py'
+      - 'support_diagnostics.py'
+      - 'remote_support/**'
       - 'requirements.txt'
       - 'download_support.py'
       - 'update_support.py'
@@ -169,6 +173,9 @@ jobs:
       - name: Check updater release selection and download safety
         run: python -m unittest discover -s tests -v
 
+      - name: Check hosted support relay
+        run: node --test remote_support/cloudflare/test/worker.test.mjs
+
       - name: Build the download browser helper
         run: python tools/build_host_helper.py
 
@@ -299,6 +306,7 @@ jobs:
           python3 -m pip install 'requests>=2.28'
           python3 -m unittest discover -s tests -v
           python3 -m unittest discover -s macos/backend/tests -v
+          node --test remote_support/cloudflare/test/worker.test.mjs
 
       - name: Build the pinned Highball helper and include its source
         run: bash macos/package_highball_helper.sh
