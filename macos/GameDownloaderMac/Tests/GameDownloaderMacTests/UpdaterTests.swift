@@ -77,10 +77,16 @@ final class UpdaterTests: XCTestCase {
         try writeExecutable("""
         #!/bin/bash
         mkdir -p "$4/Game Installer.app/Contents"
-        echo bundle > "$4/Game Installer.app/Contents/Info.plist"
+        cat > "$4/Game Installer.app/Contents/Info.plist" <<'PLIST'
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>com.kevinawesomecoding.GameInstaller</string>
+        <key>CFBundleShortVersionString</key><string>2.0.0</string>
+        </dict></plist>
+        PLIST
         echo new > "$4/Game Installer.app/new-marker"
         """, to: bin.appending(path: "ditto"))
-        try writeExecutable("#!/bin/bash\necho com.kevinawesomecoding.GameInstaller\n", to: bin.appending(path: "PlistBuddy"))
         try writeExecutable("#!/bin/bash\ntouch \"\(opened.path)\"\n", to: bin.appending(path: "open"))
         let shouldFail = failNewAppMove ? "1" : "0"
         try writeExecutable("""
@@ -92,7 +98,8 @@ final class UpdaterTests: XCTestCase {
         let script = AppUpdater.installScript(appPath: app.path, archivePath: archive.path,
                                               stagePath: stage.path, previousPath: previous.path,
                                               statusPath: status.path, processID: 99999999,
-                                              bundleID: "com.kevinawesomecoding.GameInstaller")
+                                              bundleID: "com.kevinawesomecoding.GameInstaller",
+                                              expectedVersion: "2.0.0")
         let scriptURL = root.appending(path: "install.sh")
         try writeExecutable(script, to: scriptURL)
         let process = Process()
