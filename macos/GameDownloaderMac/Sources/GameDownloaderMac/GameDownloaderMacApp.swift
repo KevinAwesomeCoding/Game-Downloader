@@ -23,6 +23,5 @@ struct GameDownloaderMacApp: App {
         }
         .defaultSize(width: 620, height: 720)
         .windowResizability(.contentSize)
-        .windowLevel(.floating)
     }
 }

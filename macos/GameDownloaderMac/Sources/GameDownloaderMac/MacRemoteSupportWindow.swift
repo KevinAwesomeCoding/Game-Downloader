@@ -236,11 +236,13 @@ struct MacRemoteSupportWindow: View {
 
             HStack {
                 if controller.isConnected && controller.activeMode == .assistance {
-                    Button(controller.isPaused ? "Resume access" : "Pause access") {
-                        controller.togglePause()
+                    if controller.isPaused {
+                        Button("Resume access") { controller.togglePause() }
+                            .buttonStyle(.bordered).tint(.teal)
+                    } else {
+                        Button("Pause access") { controller.togglePause() }
+                            .buttonStyle(.borderedProminent).tint(.orange)
                     }
-                    .buttonStyle(controller.isPaused ? .bordered : .borderedProminent)
-                    .tint(controller.isPaused ? .teal : .orange)
                 }
                 Spacer()
                 Button(controller.isConnected ? "Disconnect" : "Cancel session", role: .destructive) {

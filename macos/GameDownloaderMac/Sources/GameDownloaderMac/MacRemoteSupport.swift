@@ -182,7 +182,7 @@ final class MacRemoteSupportController: ObservableObject {
                 pairingCodeValue = nil
                 pairingCode = nil
                 supporterName = request["supporter_name"] as? String ?? "Your supporter"
-                grants = approved
+                self.grants = approved
                 isPaused = mode == .diagnostics
                 isConnected = true
                 accessWarning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
@@ -643,7 +643,7 @@ private enum MacRemoteOperations {
             if action == "scroll" {
                 let point = CGEvent(source: nil)?.location ?? .zero
                 let delta = max(-10, min(10, (task["delta"] as? Int ?? 0) / 120))
-                guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(delta)) else { throw MacRemoteSupportError.permission("macOS could not create the scroll event") }
+                guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(delta), wheel2: 0, wheel3: 0) else { throw MacRemoteSupportError.permission("macOS could not create the scroll event") }
                 event.location = point
                 event.post(tap: .cghidEventTap)
             } else {
@@ -664,10 +664,9 @@ private enum MacRemoteOperations {
             }
         case "key":
             guard let keyName = task["key"] as? String, let (keyCode, flags) = keyCode(keyName) else { throw MacRemoteSupportError.malformed("Keyboard key is not supported on Mac") }
-            let modifier: CGEventFlags = keyName.hasPrefix("CTRL+") ? .maskCommand : []
             for down in [true, false] {
                 guard let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down) else { throw MacRemoteSupportError.permission("macOS could not create the keyboard event") }
-                event.flags = modifier.isEmpty ? flags : modifier
+                event.flags = flags
                 event.post(tap: .cghidEventTap)
             }
         case "text":
@@ -682,12 +681,12 @@ private enum MacRemoteOperations {
         }
     }
 
-    private static func keyCode(_ name: String) -> (CGKeyCode, CGEventFlags) {
+    private static func keyCode(_ name: String) -> (CGKeyCode, CGEventFlags)? {
         let codes: [String: CGKeyCode] = ["ENTER": 36, "ESC": 53, "TAB": 48, "SPACE": 49,
                                           "BACKSPACE": 51, "DELETE": 117, "UP": 126, "DOWN": 125,
                                           "LEFT": 123, "RIGHT": 124, "HOME": 115, "END": 119,
                                           "CTRL+L": 37, "CTRL+C": 8, "CTRL+V": 9]
-        guard let code = codes[name] else { return (0, []) }
+        guard let code = codes[name] else { return nil }
         return (code, name.hasPrefix("CTRL+") ? .maskControl : [])
     }
 }
