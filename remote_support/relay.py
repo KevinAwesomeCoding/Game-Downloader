@@ -23,18 +23,18 @@ SESSION_TTL = 3600
 REQUEST_TTL = 600
 REPORT_LIMIT = 512 * 1024
 TOOL_DEFINITIONS = [
-    {"name": "pair_device", "description": "Claim a device's one-time code. The device owner must approve locally.", "inputSchema": {"type": "object", "properties": {"pairing_code": {"type": "string"}}, "required": ["pairing_code"]}},
-    {"name": "list_devices", "description": "List this supporter's active, consented diagnostic sessions.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "pair_device", "description": "Claim a device's one-time code. The device owner confirms the session once; access is then active until paused or disconnected.", "inputSchema": {"type": "object", "properties": {"pairing_code": {"type": "string"}}, "required": ["pairing_code"]}},
+    {"name": "list_devices", "description": "List this supporter's active, consented diagnostic and assistance sessions.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "request_diagnostics", "description": "Ask the device owner to approve a diagnostics report for the locally selected game.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
     {"name": "get_diagnostics", "description": "Check a report request, or retrieve its one-time report after local approval.", "inputSchema": {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}},
     {"name": "end_diagnostics_session", "description": "End one of this supporter's active diagnostic sessions.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
-    {"name": "list_remote_windows", "description": "Request a locally approved list of visible windows in a remote-assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
-    {"name": "capture_remote_screen", "description": "Request one locally approved screenshot from a remote-assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "window_id": {"type": "string"}}, "required": ["device_id"]}},
-    {"name": "run_remote_diagnostic", "description": "Request one fixed diagnostic operation after local approval.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "operation": {"type": "string", "enum": ["system_summary", "visible_windows", "running_processes"]}}, "required": ["device_id", "operation"]}},
-    {"name": "run_remote_command", "description": "Propose one PowerShell command to the device owner. After they approve the exact command, it runs with Game Installer's current Windows permissions (which may be administrator); each command needs separate approval.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "command": {"type": "string", "minLength": 1, "maxLength": 4000}}, "required": ["device_id", "command"]}},
-    {"name": "send_remote_input", "description": "Send one bounded input action while device owner has enabled active control.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "action": {"type": "string", "enum": ["click", "move", "scroll", "key", "text"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "delta": {"type": "integer"}, "key": {"type": "string"}, "text": {"type": "string"}}, "required": ["device_id", "action"]}},
+    {"name": "list_remote_windows", "description": "List visible windows while the owner's remote-assistance session is active and not paused.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
+    {"name": "capture_remote_screen", "description": "Capture one screenshot while the owner's remote-assistance session is active and not paused.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "window_id": {"type": "string"}}, "required": ["device_id"]}},
+    {"name": "run_remote_diagnostic", "description": "Run one fixed diagnostic operation while the owner's remote-assistance session is active and not paused.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "operation": {"type": "string", "enum": ["system_summary", "visible_windows", "running_processes"]}}, "required": ["device_id", "operation"]}},
+    {"name": "run_remote_command", "description": "Run one PowerShell command while the owner's remote-assistance session is active and not paused. It uses Game Installer's current Windows permissions (which may be administrator) and does not bypass UAC or the secure desktop.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "command": {"type": "string", "minLength": 1, "maxLength": 4000}}, "required": ["device_id", "command"]}},
+    {"name": "send_remote_input", "description": "Send one bounded mouse or keyboard action while the owner's remote-assistance session is active and not paused.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "action": {"type": "string", "enum": ["click", "move", "scroll", "key", "text"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "delta": {"type": "integer"}, "key": {"type": "string"}, "text": {"type": "string"}}, "required": ["device_id", "action"]}},
     {"name": "get_remote_assistance_result", "description": "Retrieve a one-time assistance result.", "inputSchema": {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}},
-    {"name": "pause_remote_control", "description": "Pause input for an assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
+    {"name": "pause_remote_control", "description": "Pause all remote actions for an assistance session. The device owner can also pause locally.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
     {"name": "end_remote_assistance", "description": "End an assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
 ]
 
@@ -136,7 +136,7 @@ class RelayState:
             request_id = device.get("pending_request")
             if request_id:
                 task = self.assistance.get(request_id)
-                if task and task.get("task", {}).get("type") == "input" and device.get("control_paused") and task["status"] == "pending":
+                if task and device.get("control_paused") and task["status"] == "pending":
                     task["status"] = "rejected"; device["pending_request"] = None
                 if task and task["status"] == "pending":
                     return {"event": {"type": "assistance_request", "request_id": request_id, "task": task["task"]}, "control_paused": device.get("control_paused", True)}
@@ -166,13 +166,18 @@ class RelayState:
                 return {"status": "active"}
             if device["status"] != "consent_pending":
                 raise ValueError("Pairing request is no longer active")
-            grants = payload.get("grants") or {}
-            device.update({"status": "active", "token_hash": token_hash, "pairing_code": None, "last_seen": self.clock(),
-                           "grants": {"screen": bool(grants.get("screen")) if device.get("session_mode") == "assistance" else False,
-                                      "commands": bool(grants.get("commands")) if device.get("session_mode") == "assistance" else False,
-                                      "repair": bool(grants.get("repair")) if device.get("session_mode") == "assistance" else False,
-                                      "control": bool(grants.get("control")) if device.get("session_mode") == "assistance" else False},
-                           "control_paused": not bool(grants.get("control"))})
+            is_assistance = device.get("session_mode") == "assistance"
+            device.update({
+                "status": "active",
+                "token_hash": token_hash,
+                "pairing_code": None,
+                "last_seen": self.clock(),
+                # The owner starts an assistance session once; after pairing,
+                # every remote capability is active until they pause or disconnect.
+                "grants": {"screen": is_assistance, "commands": is_assistance,
+                           "repair": is_assistance, "control": is_assistance},
+                "control_paused": not is_assistance,
+            })
             return {"status": "active"}
 
     def device_cancel_pairing(self, payload):
@@ -267,11 +272,12 @@ class RelayState:
             self._cleanup()
             device = self._owned_device(device_id)
             if device.get("session_mode") != "assistance": raise ValueError("This is a diagnostics-only session")
+            if device.get("control_paused"): raise ValueError("Remote access is paused on the device")
             grants = device.get("grants", {})
             if task.get("type") in ("windows", "screenshot") and not grants.get("screen"): raise ValueError("Screen sharing is not enabled")
             if task.get("type") == "diagnostic" and (not grants.get("commands") or task.get("operation") not in ("system_summary", "visible_windows", "running_processes")): raise ValueError("Diagnostic operation is not enabled")
-            if task.get("type") == "command" and (not grants.get("repair") or not isinstance(task.get("command"), str) or not task["command"].strip() or len(task["command"]) > 4000 or "\x00" in task["command"]): raise ValueError("Approved repair commands are not enabled or the command is invalid")
-            if task.get("type") == "input" and (not grants.get("control") or device.get("control_paused")): raise ValueError("Remote control is paused or disabled")
+            if task.get("type") == "command" and (not grants.get("repair") or not isinstance(task.get("command"), str) or not task["command"].strip() or len(task["command"]) > 4000 or "\x00" in task["command"]): raise ValueError("Remote commands are not enabled or the command is invalid")
+            if task.get("type") == "input" and not grants.get("control"): raise ValueError("Remote control is disabled")
             if device.get("pending_request"): raise ValueError("Another assistance action is pending")
             request_id = secrets.token_urlsafe(16)
             self.assistance[request_id] = {"request_id": request_id, "device_id": device_id, "task": task, "status": "pending", "created_at": self.clock(), "result": None}
@@ -289,8 +295,9 @@ class RelayState:
             if not payload.get("allow"):
                 request["status"] = "rejected"; device["pending_request"] = None
                 return {"status": "rejected"}
-            if request["task"].get("type") == "input" and (not device.get("grants", {}).get("control") or device.get("control_paused")): raise ValueError("Interactive control is not active")
-            if request["task"].get("type") == "command" and not device.get("grants", {}).get("repair"): raise ValueError("Repair commands are not enabled")
+            if device.get("control_paused"): raise ValueError("Remote access is paused on the device")
+            if request["task"].get("type") == "input" and not device.get("grants", {}).get("control"): raise ValueError("Interactive control is not active")
+            if request["task"].get("type") == "command" and not device.get("grants", {}).get("repair"): raise ValueError("Remote commands are not enabled")
             request["status"] = "approved"
             return {"status": "approved", "task": request["task"]}
 
@@ -324,14 +331,14 @@ class RelayState:
             device["control_paused"] = bool(payload.get("paused", True))
             if device["control_paused"] and device.get("pending_request"):
                 pending = self.assistance.get(device["pending_request"])
-                if pending and pending.get("task", {}).get("type") == "input" and pending["status"] == "pending":
+                if pending and pending["status"] == "pending":
                     pending["status"] = "rejected"; device["pending_request"] = None
             return {"status": "paused" if device["control_paused"] else "active"}
 
     def supporter_list_devices(self):
         with self.lock:
             self._cleanup()
-            return [{"device_id": d["device_id"], "game_id": d["game_id"], "game_name": d["game_name"], "status": d["status"], "supporter_name": d.get("supporter_name"), "session_mode": d.get("session_mode", "diagnostics"), "grants": d.get("grants", {})}
+            return [{"device_id": d["device_id"], "game_id": d["game_id"], "game_name": d["game_name"], "status": d["status"], "supporter_name": d.get("supporter_name"), "session_mode": d.get("session_mode", "diagnostics"), "grants": d.get("grants", {}), "control_paused": d.get("control_paused", True)}
                     for d in self.devices.values() if d["status"] == "active"]
 
     def supporter_get_report(self, request_id):
@@ -396,7 +403,7 @@ class RelayState:
                 device = self._owned_device(str(arguments.get("device_id", ""))); device["control_paused"] = True
                 if device.get("pending_request"):
                     pending = self.assistance.get(device["pending_request"])
-                    if pending and pending.get("task", {}).get("type") == "input" and pending["status"] == "pending": pending["status"] = "rejected"; device["pending_request"] = None
+                    if pending and pending["status"] == "pending": pending["status"] = "rejected"; device["pending_request"] = None
                 return {"status": "paused"}
         if name == "end_remote_assistance": return self.end_session(str(arguments.get("device_id", "")), "assistance")
         raise ValueError("Unknown tool")

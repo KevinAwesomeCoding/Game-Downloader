@@ -1,5 +1,32 @@
 # Remote diagnostics and Windows assistance
 
+## Current source update (not deployed)
+
+This branch makes the Windows remote-assistance session less repetitive. The
+hosted Worker has **not** been deployed with these changes; the live deployment
+still runs the previous per-action approval behavior until an explicit deploy
+is requested.
+
+- Pairing uses a cryptographically random one-time code. Codes are short-lived
+  (five minutes), single-use, and rate-limited by the hosted Worker. The code is
+  invalidated when pairing ends.
+- The owner starts the session and confirms the authenticated supporter once.
+  After that, the active session automatically allows window listing,
+  screenshots, fixed diagnostics, PowerShell commands, and mouse/keyboard
+  input. There are no per-screenshot, per-command, or per-input approval
+  dialogs.
+- The session window stays visible with the supporter identity, enabled
+  capabilities, live status, and immediate **Pause access** / **Disconnect**
+  controls. Pause blocks every remote action locally and synchronizes the
+  paused state to the relay. Disconnect ends the session and revokes the device
+  credential.
+- Commands run only inside the authenticated, owner-started session with Game
+  Installer's current Windows token. There is no unauthenticated shell, and no
+  bypass of Windows sign-in, UAC, or the secure desktop.
+- The diagnostics-only flow is unchanged: each diagnostics report still needs a
+  local approval and logs remain a separate opt-in. macOS behavior is
+  unchanged.
+
 ## Two separate session types
 
 Game Installer keeps **Remote diagnostics** as its existing diagnostics-only
@@ -8,152 +35,143 @@ each report and logs are separately opt-in.
 
 The Windows-only **Remote assistance** entry is a separate pairing mode and
 requires the separate `game-support:remote-assist` OAuth permission. It does
-not inherit the diagnostics permission. At pairing, the owner chooses among
-four off-by-default grants:
+not inherit the diagnostics permission. After one owner confirmation, the
+active session enables these capabilities automatically:
 
-- **Window titles and screenshots:** a supporter can request a one-time list of
-  visible titled windows, then request one screenshot of a currently visible
-  window by its listed ID or of the primary screen. Every request gets a local
-  Yes/No prompt. The helper scales and JPEG-encodes the image under 300 KiB.
-- **Fixed diagnostics:** each request gets a local prompt. The operations are
-  system summary, visible-window list, and process names.
-- **PowerShell repair commands:** the supporter may propose a command of up to
-  4,000 characters. The owner sees the exact command in a review dialog and
-  must approve every command separately. It runs through PowerShell without a
-  profile, in a non-interactive process, with a 35-second limit and bounded
-  output. It uses the Windows permissions of Game Installer itself; this
-  packaged build requests administrator access, so commands may run elevated.
-  The command does not bypass UAC. The owner must not approve commands they do
-  not understand. Afterward the owner reviews bounded stdout/stderr and chooses
-  whether to share it. Commands and output are not written to logs. Approved
-  output is returned once to the supporter. Stop command and timeout terminate
-  the active PowerShell process tree where Windows permits it. This is powerful
-  access and should only be enabled for a trusted supporter.
-- **Mouse and keyboard:** when granted, control is visibly marked active. The
-  supporter can send bounded cursor move/click/scroll, a small named-key list,
-  or up to 200 characters of text per call. The owner’s local Pause button
-  immediately blocks new input in the device process and synchronizes the
-  paused state to the relay. The owner may resume or disconnect. Rate limits and
-  one queued action at a time constrain the supporter side.
+- **Window titles and screenshots:** the supporter can list visible titled
+  windows and capture one screenshot of a currently visible window by its
+  listed ID or of the primary screen. The helper scales and JPEG-encodes the
+  image under 300 KiB.
+- **Fixed diagnostics:** system summary, visible-window list, and process names.
+- **PowerShell commands:** the supporter may run a command of up to 4,000
+  characters. It runs through PowerShell without a profile, in a
+  non-interactive process, with a 35-second limit and bounded output. It uses
+  the Windows permissions of Game Installer itself; this packaged build
+  requests administrator access, so commands may run elevated. The command does
+  not bypass UAC. Commands and output are not written to logs. Output is
+  returned once to the supporter. Stop command and timeout terminate the active
+  PowerShell process tree where Windows permits it. This is powerful access and
+  should only be used with a trusted supporter.
+- **Mouse and keyboard:** control is visibly marked active. The supporter can
+  send bounded cursor move/click/scroll, a small named-key list, or up to 200
+  characters of text per call. The owner’s **Pause access** button immediately
+  blocks new actions in the device process and synchronizes the paused state to
+  the relay. The owner may resume or disconnect. Rate limits and one queued
+  action at a time constrain the supporter side.
 
 The owner sees the authenticated supporter during pairing and in the session
-status, the granted capabilities, the active/paused control state, and every
-window, screenshot, diagnostic, or command request before it runs. Disconnect
-revokes the device credential and clears queued results. The relay keeps action results
-for at most 60 seconds and delivers them once. No report/screenshot contents or
-tokens are logged by the Worker or local relay. Existing diagnostics log
-collection remains an independent unchecked opt-in.
+status, the enabled capabilities, and the active/paused state. Disconnect
+revokes the device credential and clears queued results. The relay keeps action
+results for at most 60 seconds and delivers them once. No report, screenshot,
+or command contents and no tokens are logged by the Worker or local relay.
+Existing diagnostics log collection remains an independent unchecked opt-in.
 
 This does not bypass Windows login, UAC, or secure desktop. `SendInput` can be
 blocked by Windows when the target has higher integrity or is on the secure
 desktop; the helper reports that failure. The packaged Game Installer currently
 uses `uac_admin=True`, so its helper process itself can have elevated
-integrity. Approved PowerShell commands inherit that current privilege level,
-which the owner is shown before approving a command. The helper cannot control
-the secure desktop. Approved input can reach other ordinary desktop
-applications while control is active.
+integrity. Commands inherit that current privilege level. The helper cannot
+control the secure desktop. Input can reach other ordinary desktop
+applications while the session is active.
 
 ## Architecture and connection flow
 
 1. The Windows app pairs through outbound HTTPS polling to the Cloudflare
-   Worker. It opens no inbound port and needs no router change. The existing
-   one-time code, Auth0 supporter identity, and device token hash are reused;
-   the session record also carries a mode and locally selected capability
-   grants.
+   Worker. It opens no inbound port and needs no router change. It displays a
+   random one-time code generated with a cryptographically secure random
+   source. The Worker stores only the code hash, plus the Auth0 supporter
+   identity and device token hash.
 2. A supporter calls `pair_device` in an authenticated Codex MCP connection.
-   The device owner approves pairing and selects the grants. The Worker rejects
-   assistance actions on diagnostics sessions or without the separate OAuth
-   scope/grant.
+   The device owner confirms the authenticated supporter once. For a Windows
+   assistance session, the Worker enables the full capability set for that
+   active session. The Worker rejects assistance actions on diagnostics
+   sessions, without the separate OAuth scope, or while the session is paused.
 3. The Codex MCP tools queue a typed request in the Durable Object. The device
-   polls and shows local approval for each window, screenshot, diagnostic, or
-   exact PowerShell command. Input requests are accepted only while interactive
-   control is locally enabled and not paused.
-4. The device performs the approved operation and returns the bounded result to
-   the Worker. A supporter retrieves it once through MCP; screenshot results
-   are returned as MCP image content. Actions expire after one minute. Sessions
+   polls, automatically accepts the request while the session is active and not
+   paused, performs the operation, and returns the bounded result. There are no
+   per-action owner dialogs.
+4. A supporter retrieves the result once through MCP; screenshot results are
+   returned as MCP image content. Actions expire after one minute. Sessions
    expire after one hour without a device poll; unused pairing codes expire
-   after five minutes.
+   after five minutes. Disconnect revokes the device credential immediately.
 
 The hosted implementation is in `remote_support/cloudflare/src/index.mjs`; its
 Durable Object is SQLite-backed and stores device/session metadata, pending
-typed actions and short-lived results. The local Python relay mirrors the
-assistance protocol for two-client development tests and is loopback-only.
-`remote_support/windows_assistance.py` contains the Windows screen/window,
-read-only query, approved PowerShell, and input adapters. The assistance UI is
-optional; the existing macOS app remains unchanged, and this mode is not
-available on macOS.
+typed actions, short-lived results, and failed-pairing rate counters. The local
+Python relay mirrors the assistance protocol for two-client development tests
+and is loopback-only. `remote_support/windows_assistance.py` contains the
+Windows screen/window, read-only query, PowerShell, and input adapters. The
+assistance UI is optional; the existing macOS app remains unchanged, and this
+mode is not available on macOS.
 
-Approved PowerShell commands now run through the published WinReach MCP server
-as a private local stdio child process. The remote Codex MCP connection still
-terminates at Game Installer's Worker; WinReach does not open an HTTP listener
-or Cloudflare tunnel. The helper starts WinReach only after the local owner
-approves the exact command, then reviews and can keep the output private. The
-Windows packaging pipeline bundles Node.js 24 and the pinned `winreach-mcp`
-`0.2.1` runtime, so recipients do not need Node.js installed. The bundled
-runtime is Node.js 24 or newer. Its MIT license
-is included at `remote_support/winreach/LICENSE`.
+PowerShell commands run through the published WinReach MCP server as a private
+local stdio child process. The remote Codex MCP connection still terminates at
+Game Installer's Worker; WinReach does not open an HTTP listener or Cloudflare
+tunnel. The helper starts WinReach only after the owner has started and
+confirmed the assistance session, and output is returned automatically as part
+of that session. The Windows packaging pipeline bundles Node.js 24 and the
+pinned `winreach-mcp` `0.2.1` runtime, so recipients do not need Node.js
+installed. The bundled runtime is Node.js 24 or newer. Its MIT license is
+included at `remote_support/winreach/LICENSE`.
 
 The bridge deliberately leaves WinReach screenshots, input, file transfer, and
 its audit file disabled. Game Installer continues to provide its own selected
-window screenshot and owner-pausable input, with per-request local approvals.
+window screenshot and owner-pausable input. WinReach is not exposed as a second
+public MCP endpoint.
 The WinReach runtime's general PowerShell tool is reachable only through the
 owner-approved Game Installer path; it is not exposed as a second public MCP
 endpoint. Its audit log remains off, and command/output content is not saved by
 this bridge. See `remote_support/winreach/README.md` for update and packaging
 notes.
 
-## State and real-computer verification
+## State and verification
 
-The Cloudflare Worker assistance implementation is deployed at
+### Live hosted deployment (previous behavior)
+
+The Cloudflare Worker is still deployed at
 `https://game-installer-support.kevinanil5.workers.dev` (version
-`b9b4826e-c9b1-4e12-b183-296692ffdc35`). The live OAuth resource metadata now
-advertises both diagnostics and remote-assistance scopes, and an unauthenticated
-`POST /mcp` returns 401 with the OAuth resource challenge. Auth0 now defines the
-separate remote-assistance permission, grants both scopes to the Codex third-party app, and assigns the
-assistance permission to the existing supporter role (currently assigned only
-to the owner's account). Auth0 consent was completed and `codex mcp login`
-reported success. The current Codex tool registry now exposes all eight
-assistance tools, including `run_remote_command` and `send_remote_input`. An
-older chat initially retained its diagnostics-only schema; reopen the chat if
-the tool list appears stale. The deployed Worker was exercised with separate
-synthetic device and Codex supporter clients: pairing approval, window listing,
-approved synthetic screenshot retrieval, approved `system_summary` and
-`running_processes` results, pause enforcement, disconnect/credential
-revocation, and pairing-code expiry all succeeded. Attempting input while
-paused was rejected by the Worker. These were hosted protocol tests with a
-simulated device, not a physical remote computer.
+`b9b4826e-c9b1-4e12-b183-296692ffdc35`). That deployment predates this source
+update and still runs the previous per-action approval behavior. It has **not**
+been redeployed with the longer one-time code or automatic full-session access. The
+live OAuth resource metadata advertises both diagnostics and remote-assistance
+scopes, unauthenticated `POST /mcp` returns 401 with the OAuth resource
+challenge, and Auth0 defines the separate remote-assistance permission for the
+existing supporter account. Those hosted synthetic-client checks covered the
+older flow only.
 
-The deployed Worker now includes the separately granted `run_remote_command`
-tool. It requires the existing `game-support:remote-assist` scope and the new
-on-device repair-command grant; each command still requires local approval. No
-Cloudflare secrets, Durable Object migrations, or Auth0 scopes were changed for
-this addition. The current session's MCP tool catalog now includes this tool;
-the earlier stale-schema issue is resolved for this chat.
+### New source tests (local, not hosted)
 
-Local verification covers separate supporter/device clients against the local
-relay and Worker test harness, including OAuth scope separation, capability
-gates, expired pairing/action codes, owner rejection, retryable polling,
-one-time results, unauthorized publishing, rate limits, pause, disconnect, and
-session expiry. The hosted synthetic-client test used a generated 8x8 JPEG and
-synthetic system/process fixture values only. Device disconnect caused its next
-poll to return HTTP 401. The deployed Worker rejected a pairing code after its
-five-minute TTL.
-Windows APIs were exercised locally for actual system summary, process and
-window enumeration, and selected-window JPEG capture. A temporary window was
-focused by the injected mouse click, but `SendInput` key events did not reach its
-test control in this automation context, so keyboard delivery was not verified.
-No screenshot, diagnostic action, or mouse/keyboard input has been verified
-across two actual computers for this new assistance mode. The older
+The local Python relay and the Worker test harness now verify:
+
+- longer one-time code format and cryptographic generation path;
+- wrong, expired, and already-used pairing claims;
+- the hosted Worker's existing pairing/poll rate limits;
+- single-use pairing and concurrent independent sessions;
+- automatic full-session access after one owner confirmation;
+- window listing, screenshot, fixed diagnostics, command, and input task paths;
+- Pause blocking every capability, not only input;
+- disconnect and credential revocation;
+- preserved diagnostics-only approval flow and OAuth scope separation;
+- one-time result retrieval, action expiry, owner rejection, and polling.
+
+The real local Windows adapter check used the current Windows machine, not a
+second computer. It verified actual system summary, process enumeration, visible
+window enumeration, a real primary-screen JPEG capture, mouse click plus text
+and key delivery into an isolated temporary window, and local Pause blocking.
+It did not verify delivery across two physical computers, another Windows
+version, a non-admin recipient, multi-monitor coordinate mapping, or behavior
+against UAC/secure-desktop prompts (which must never be automated). The older
 diagnostics-only flow was previously tested between two computers; that does
-not verify this new mode.
+not verify the new automatic assistance flow.
 
 ## Cloudflare and Auth0 setup
 
-The Worker has been deployed to the existing Cloudflare Free account using its
-existing `workers.dev` hostname, Durable Object binding, and secrets. No new
-secret or migration was needed. Wrangler 4.168.0 bundled and deployed the
-46.18 KiB source bundle on 2026-12-04. Deployment version:
-`b9b4826e-c9b1-4e12-b183-296692ffdc35`.
+The previous Worker version was deployed to the existing Cloudflare Free
+account using its existing `workers.dev` hostname, Durable Object binding, and
+secrets (version `b9b4826e-c9b1-4e12-b183-296692ffdc35`). The current source
+changes are **not** deployed. Deploying them later should not require a new
+secret or Durable Object migration; roll out and verify explicitly when
+requested. Do not deploy automatically from this branch.
 
 ### Auth0
 
@@ -232,49 +250,46 @@ prototype.
 Other practical limits: one pending assistance action per device; 60-second
 action/result expiry; a 300 KiB JPEG cap; visible top-level windows only; up to
 250 process names with no command lines; the primary screen or one currently
-listed window only; no video stream or dedicated file-transfer tool. The
-approved PowerShell tool is general-purpose and can read or change anything
-available to Game Installer's Windows token, including launching apps; the
-command string is bounded but is not a sandbox. The owner must review every
-command, and outputs are short-lived. Stopping a command cannot undo completed
-changes or stop a process that the command already detached before cancellation.
-Secure-desktop interaction is unavailable. Input coordinate
-mapping is based on the primary display, so multi-monitor selection and
-DPI-specific coordinate mapping need more work. The local and Worker tests do
-not run in Cloudflare's production workerd instance.
+listed window only; no video stream or dedicated file-transfer tool. Pairing
+codes are random, valid for five minutes, single-use, and rate-limited by the
+hosted Worker (pair starts per IP, claims per supporter, and attempts per code).
+The PowerShell tool is general-purpose and can read or change anything available to
+Game Installer's Windows token, including launching apps; the command string is
+bounded but is not a sandbox. The owner confirms the full session once, so they
+should only do that for a supporter they trust; Pause and Disconnect remain the
+immediate stop controls. Stopping a command cannot undo completed changes or
+stop a process that the command already detached before cancellation.
+Secure-desktop interaction is unavailable. Input coordinate mapping is based on
+the primary display, so multi-monitor selection and DPI-specific coordinate
+mapping need more work. The local and Worker tests do not run in Cloudflare's
+production workerd instance.
 
-## Real two-computer test steps
+## Real two-computer test steps (not yet performed for this source)
 
-1. Open a new Codex chat if the existing one does not expose the remote
-   assistance tools. The Auth0 scope grant and CLI OAuth refresh are complete.
-2. Copy and run `GameInstaller-RemoteAssist-Test.exe` on the other Windows
-   computer; it is the updated, unpublished test build.
-3. On that computer, right-click an installed game and choose **Start Windows
-   remote assistance…**. Start a session and share the five-minute code with
-   the supporter.
-4. In the authenticated Codex chat, call `pair_device` with the code. The
-   remote owner checks the supporter identity and grants only the capabilities
-   to be tested.
-5. Test window listing, request a screenshot of one listed window, and run
-   `system_summary`/`running_processes`; the owner must approve each. Retrieve
-   each result with `get_remote_assistance_result`.
-6. To test repair commands, separately grant **PowerShell repair commands** and
-   call `run_remote_command` with a harmless command such as
-   `Get-Process | Select-Object -First 3 Name, Id`. The owner reviews and
-   approves the exact command in Game Installer. Retrieve bounded stdout,
-   stderr, and exit code with `get_remote_assistance_result`. The owner can use
-   **Stop command** to interrupt it, or disconnect to revoke the session.
-7. Screen and fixed diagnostics are the first real-PC test. Mouse/keyboard
-   control remains unverified across computers; only test it later if the owner
-   explicitly enables it, using one harmless action in a disposable app. Verify
-   that Pause blocks input, then disconnect. Never approve UAC or Windows login
-   prompts.
+1. Build a Windows test executable from this branch. The previously noted
+   `GameInstaller-RemoteAssist-Test.exe` predates the automatic-access change,
+   so do not use it to verify this behavior.
+2. Deploy the updated Worker only when explicitly requested; the live Worker
+   still has the old behavior.
+3. On the other Windows computer, right-click an installed game and choose
+   **Start Windows remote assistance…**. Start a session and share the
+   five-minute one-time code with the supporter.
+4. In the authenticated Codex chat, call `pair_device` with the code and have the
+   device owner confirm the supporter once.
+5. Without further local prompts, test window listing, a screenshot, and
+   `system_summary`/`running_processes`. Retrieve each result with
+   `get_remote_assistance_result`.
+6. Run a harmless command such as
+   `Get-Process | Select-Object -First 3 Name, Id` and retrieve bounded stdout,
+   stderr, and exit code. Confirm output is shared automatically.
+7. Test one harmless mouse/keyboard action in a disposable app, verify the
+   visible session status, click **Pause access** and confirm every capability is
+   blocked, resume, then **Disconnect** and confirm the credential is revoked.
+   Never approve UAC or Windows login prompts.
 
-Capture the tool result and device UI/status separately. The Worker, Auth0
-permission grant, and Codex MCP refresh are configured, and hosted synthetic
-checks passed. A real device owner must still approve pairing and each requested
-operation locally; do not claim real remote assistance until the two-computer
-test succeeds.
+Capture the tool result and device UI/status separately. The current source
+tests are local and synthetic; do not claim real two-computer remote assistance
+until this succeeds.
 
 ## Development tests
 
@@ -284,17 +299,18 @@ python -m unittest tests.test_remote_support_relay
 python -m unittest tests.test_owned_games_ui
 ```
 
-On 2026-12-04, `python -m unittest discover -s tests -v` passed all 131 tests
-after removing malformed `GIT_CONFIG_*` variables from the test process only;
-`node --test remote_support/cloudflare/test/worker.test.mjs` passed all 10
-Worker tests. The Windows build completed with PyInstaller 6.17.0. It has not
-been smoke-tested because the isolated VM is waiting for a host restart.
+On 2026-12-04 after this source update, `python -m unittest discover -s tests -v`
+passed all 136 Python tests and `node --test
+remote_support/cloudflare/test/worker.test.mjs` passed all 15 Worker tests. A
+real local Windows adapter check also exercised system summary, processes,
+visible windows, a primary-screen JPEG, mouse/text/key delivery into an isolated
+temporary window, and Pause blocking. No two-computer test has been performed.
 
 The two-client local relay integration test includes an actual local Windows
-system-summary operation after simulated user consent and, when PowerShell is
-available, an actual harmless `Write-Output` command after simulated review of
-the exact command text. Worker tests simulate separate device and supporter
-clients, command grant enforcement, owner approval/rejection, output retrieval,
-and validation. For visual/input API work, use only an isolated temporary
-window and restore the previous foreground window. Do not run control tests
-against the user's ordinary apps.
+system-summary operation and, when PowerShell is available, an actual harmless
+`Write-Output` command after the single assistance-session confirmation. Worker
+tests simulate separate device and supporter clients, automatic capability
+activation, pause blocking, disconnect/revocation, diagnostics-only per-report
+approval, rate limiting, and validation. For visual/input API work, use only an
+isolated temporary window and restore the previous foreground window. Do not
+run control tests against the user's ordinary apps.
