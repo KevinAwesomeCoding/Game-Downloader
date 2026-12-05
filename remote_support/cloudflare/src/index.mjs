@@ -13,11 +13,11 @@ const TOOLS = [
   { name: "request_diagnostics", description: "Ask the device owner to approve a report for the locally selected game.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
   { name: "get_diagnostics", description: "Check a request or retrieve its one-time report after local approval.", inputSchema: { type: "object", properties: { request_id: { type: "string" } }, required: ["request_id"] } },
   { name: "end_diagnostics_session", description: "End one of this supporter's active diagnostic sessions.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
-  { name: "list_remote_windows", description: "List visible windows while the owner's remote-assistance session is active and not paused.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
-  { name: "capture_remote_screen", description: "Capture one screenshot while the owner's remote-assistance session is active and not paused. Supply a visible window id from list_remote_windows, or omit for the primary screen.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, window_id: { type: "string", pattern: "^[0-9]{1,20}$" } }, required: ["device_id"] } },
-  { name: "run_remote_diagnostic", description: "Run one fixed, read-only diagnostic operation while the owner's remote-assistance session is active and not paused.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, operation: { type: "string", enum: ["system_summary", "visible_windows", "running_processes"] } }, required: ["device_id", "operation"] } },
-  { name: "run_remote_command", description: "Run one PowerShell command while the owner's remote-assistance session is active and not paused. It runs with Game Installer's current Windows permissions (which may be administrator) and does not bypass UAC or the secure desktop.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, command: { type: "string", minLength: 1, maxLength: 4000 } }, required: ["device_id", "command"] } },
-  { name: "send_remote_input", description: "Send one bounded mouse or keyboard action while the owner's remote-assistance session is active and not paused. Actions stop immediately when the owner pauses or disconnects.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, action: { type: "string", enum: ["click", "move", "scroll", "key", "text"] }, x: { type: "integer", minimum: 0, maximum: 10000 }, y: { type: "integer", minimum: 0, maximum: 10000 }, delta: { type: "integer", minimum: -1200, maximum: 1200 }, key: { type: "string", enum: ["ENTER", "ESC", "TAB", "SPACE", "BACKSPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END", "CTRL+L", "CTRL+C", "CTRL+V"] }, text: { type: "string", maxLength: 200 } }, required: ["device_id", "action"] } },
+  { name: "list_remote_windows", description: "List visible top-level windows while the owner's remote-assistance session is active and not paused.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
+  { name: "capture_remote_screen", description: "Capture one screenshot while the owner's remote-assistance session is active and not paused. Supply a visible window id from list_remote_windows, or omit for the primary display.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, window_id: { type: "string", pattern: "^[0-9]{1,20}$" } }, required: ["device_id"] } },
+  { name: "run_remote_diagnostic", description: "Run one fixed, read-only host diagnostic operation while the owner's remote-assistance session is active and not paused.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, operation: { type: "string", enum: ["system_summary", "visible_windows", "running_processes"] } }, required: ["device_id", "operation"] } },
+  { name: "run_remote_command", description: "Run one owner-authorized shell command while the owner's remote-assistance session is active and not paused. It runs as Game Installer's current user (PowerShell on Windows or zsh on macOS), with that account's file access. It does not bypass UAC, administrator approval, macOS permissions, or secure prompts.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, command: { type: "string", minLength: 1, maxLength: 4000 } }, required: ["device_id", "command"] } },
+  { name: "send_remote_input", description: "Send one bounded mouse or keyboard action while the owner's remote-assistance session is active and not paused. Actions stop immediately when the owner pauses or disconnects and require the host's native Accessibility permission where applicable.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, action: { type: "string", enum: ["click", "move", "scroll", "key", "text"] }, x: { type: "integer", minimum: 0, maximum: 10000 }, y: { type: "integer", minimum: 0, maximum: 10000 }, delta: { type: "integer", minimum: -1200, maximum: 1200 }, key: { type: "string", enum: ["ENTER", "ESC", "TAB", "SPACE", "BACKSPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END", "CTRL+L", "CTRL+C", "CTRL+V"] }, text: { type: "string", maxLength: 200 } }, required: ["device_id", "action"] } },
   { name: "get_remote_assistance_result", description: "Check or retrieve a one-time assistance action result; results expire after one minute.", inputSchema: { type: "object", properties: { request_id: { type: "string" } }, required: ["request_id"] } },
   { name: "pause_remote_control", description: "Pause all remote actions on an active assistance session. The device owner can also pause locally at any time.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
   { name: "end_remote_assistance", description: "End this supporter's remote-assistance session and revoke its device credential.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
@@ -104,9 +104,12 @@ async function verifySupporter(request, env) {
     valid = await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, key, fromB64url(parts[2]), encoder.encode(`${parts[0]}.${parts[1]}`));
   } catch { valid = false; }
   const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  // Auth0/OpenCode may normalize a URL resource identifier by adding a trailing
+  // slash. Treat only that URL-equivalent form as the configured audience.
+  const normalizeAudience = (value) => typeof value === "string" ? value.replace(/\/$/, "") : value;
   const scopes = typeof claims.scope === "string" ? claims.scope.split(/\s+/) : [];
   const now = Math.floor(nowMs(env) / 1000);
-  if (!valid || claims.iss !== env.OAUTH_ISSUER || !audience.includes(env.OAUTH_AUDIENCE) ||
+  if (!valid || claims.iss !== env.OAUTH_ISSUER || !audience.some((value) => normalizeAudience(value) === normalizeAudience(env.OAUTH_AUDIENCE)) ||
       !claims.sub || !Number.isFinite(claims.exp) || claims.exp <= now || (claims.nbf && claims.nbf > now) ||
       !scopes.some((scope) => ["game-support:diagnostics", "game-support:remote-assist"].includes(scope)) ||
       (env.OAUTH_ALLOWED_SUB && claims.sub !== env.OAUTH_ALLOWED_SUB)) {
@@ -166,7 +169,10 @@ export class SupportBroker {
     return json({
       resource,
       authorization_servers: [this.env.OAUTH_ISSUER],
-      scopes_supported: ["game-support:diagnostics", "game-support:remote-assist"],
+      // This endpoint is also consumed by OpenCode, whose OAuth client requests
+      // all advertised scopes. Advertise diagnostics only; remote assistance
+      // remains a separately granted scope for clients that request it directly.
+      scopes_supported: ["game-support:diagnostics"],
       resource_documentation: this.env.MCP_RESOURCE_DOCUMENTATION || resource,
     });
   }
@@ -383,9 +389,11 @@ export class SupportBroker {
     const priorCodeHash = device.pair_hash;
     device.status = "active";
     const isAssistance = device.session_mode === "assistance";
-    // The owner started the session and approved the supporter once. All
-    // assistance capabilities are live until the owner pauses or disconnects.
-    device.grants = isAssistance ? { screen: true, commands: true, repair: true, control: true }
+    // Capabilities are explicitly selected by the device owner at pairing.
+    // Diagnostics-only sessions never inherit assistance permissions.
+    const requested = body.grants && typeof body.grants === "object" ? body.grants : {};
+    device.grants = isAssistance
+      ? { screen: requested.screen === true, commands: requested.commands === true, repair: requested.repair === true, control: requested.control === true }
       : { screen: false, commands: false, repair: false, control: false };
     device.control_paused = !isAssistance;
     device.pair_hash = null;
@@ -615,12 +623,17 @@ export class SupportBroker {
   async pauseAssistanceDevice(body) {
     const device = await this.deviceFromCredential(body);
     if (device.status !== "active") throw new HttpError(409, "Assistance session is not active");
-    if (body.paused === false && !device.grants.control) throw new HttpError(403, "Interactive control is not enabled for this session");
     device.control_paused = body.paused !== false;
     await this.storage.put(`device:${device.device_id}`, device);
     if (device.pending_request) {
       const request = await this.storage.get(`assistance:${device.pending_request}`);
-      if (request?.status === "pending") { request.status = "rejected"; await this.storage.put(`assistance:${request.request_id}`, request); device.pending_request = null; await this.storage.put(`device:${device.device_id}`, device); }
+      if (request && ["pending", "approved"].includes(request.status)) {
+        request.status = "rejected";
+        request.result = null;
+        await this.storage.put(`assistance:${request.request_id}`, request);
+      }
+      device.pending_request = null;
+      await this.storage.put(`device:${device.device_id}`, device);
     }
     return { status: device.control_paused ? "paused" : "active" };
   }

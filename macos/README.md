@@ -174,6 +174,62 @@ readiness check currently calls `python3`; the packaged consumer app will need
 a bundled runtime or a native Swift implementation. The preview is not signed
 or notarized for distribution.
 
+## Remote diagnostics and assistance (new, unverified Mac source)
+
+The Settings bar now includes **Open Mac Remote Assistance**. A Mac owner can
+start either diagnostics-only pairing or a separate assistance session for
+this Mac or a selected owned game. Pairing displays the existing five-minute
+one-time code. The owner reviews the authenticated supporter and independently
+selects screen capture, fixed diagnostics, shell commands, and input. Each
+assistance action then appears in the persistent session window for a separate
+approve/decline decision; shell commands show their exact text before running.
+Pause blocks new actions, cancels the active shell process, and syncs pause to
+the relay. Disconnect revokes the device credential. Closing the session window
+also disconnects.
+
+Diagnostics reports require approval each time. Crash-report contents are not
+included. Recent Game Installer/Highball launch logs are limited to 48 KiB and
+remain unchecked unless the owner opts in for that specific report. The relay
+uses the same OAuth identity and pairing protocol as Windows. A diagnostics-only
+supporter grant cannot pair an assistance session; the supporter must have the
+separate `game-support:remote-assist` scope. The connected Codex MCP in the
+development environment exposes assistance tools; OpenCode's separate grant is
+currently diagnostics-only and needs its own authorization before assistance.
+
+macOS Screen Recording is required for window listing and screenshots.
+Accessibility is required for mouse/keyboard input. The app asks macOS for
+these native permissions and explains where to enable them; it does not bypass
+the prompts, FileVault/login screens, or secure UI. If a permission is granted
+in System Settings after a session attempt, quit and reopen Game Installer and
+start a new session so the permission state is rechecked.
+
+This code has not been compiled, run, packaged, or tested on macOS. This Windows
+workstation has no `swift` or `xcodebuild`. When a Mac is available, from the
+repository checkout run:
+
+```sh
+swift test --package-path macos/GameDownloaderMac
+bash macos/build_preview.sh
+open "$HOME/Applications/Game Installer Preview.app"
+```
+
+Then on that Mac, grant Screen Recording and Accessibility only if needed for
+the selected capabilities. Connect it to the HTTPS Worker; pair from a Codex
+chat whose Auth0 token has `game-support:remote-assist`. Test a window list,
+single-window and display screenshot, harmless fixed diagnostic, a reviewed
+temporary-file shell command, and input in a disposable test app. Approve and
+reject individual actions; pause, resume, disconnect, close the session window,
+and verify that subsequent actions are blocked. Repeat with diagnostics-only
+pairing and confirm assistance tools are denied. A second real computer is
+required to verify end-to-end transport; local simulator tests do not prove
+that path.
+
+Platform items still to verify on Mac include ScreenCaptureKit availability and
+permission refresh behavior, window IDs, display coordinates/DPI and text input
+key mappings, process cancellation when a shell command launches children,
+strict Swift concurrency/compiler diagnostics, the signed/notarized release
+package and its privacy strings, and a real two-computer Worker/MCP session.
+
 The demo requires local Python 3 and installs its reviewed Highball 0.10.26
 development helper at
 `~/Library/Application Support/Game-Downloader/HighballHelper/0.10.26/`. Its

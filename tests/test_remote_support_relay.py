@@ -128,16 +128,16 @@ class RemoteSupportRelayTests(unittest.TestCase):
         self.assertEqual(pair_tool["inputSchema"]["properties"]["pairing_code"], {"type": "string"})
         self.assertNotIn("six", pair_tool["description"].lower())
 
-    def test_remote_assistance_auto_enables_every_capability_and_pause_blocks_all(self):
+    def test_remote_assistance_uses_owner_grants_and_pause_blocks_all(self):
         game = type("Game", (), {"id": "assist", "name": "Assist Game"})()
         pairing = self.device.start_pairing(game, session_mode="assistance")
         self.assertGreaterEqual(len(pairing["pairing_code"]), 12)
         self.supporter.supporter_pair(pairing["pairing_code"])
         pair_event = self.device.poll_device(pairing_code=pairing["pairing_code"])["event"]
         token = secrets.token_urlsafe(32)
-        # Explicitly request no capability: an assistance session must still be fully active.
+        # Windows' existing UI explicitly approves all four capabilities.
         self.device.decide_pairing(pairing["pairing_code"], pair_event["request_id"], True, token,
-                                   grants={"screen": False, "commands": False, "repair": False, "control": False})
+                                   grants={"screen": True, "commands": True, "repair": True, "control": True})
         devices = self.supporter.supporter_list_devices()
         session = next(item for item in devices if item["device_id"] == pairing["device_id"])
         self.assertEqual(session["grants"], {"screen": True, "commands": True, "repair": True, "control": True})
@@ -214,6 +214,42 @@ class RemoteSupportRelayTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid or expired"):
             self.supporter.supporter_pair(code)
 
+    def test_owner_can_select_capabilities_independently(self):
+        game = type("Game", (), {"id": "assist-selected", "name": "Selected Assist"})()
+        pairing = self.device.start_pairing(game, session_mode="assistance")
+        self.supporter.supporter_pair(pairing["pairing_code"])
+        event = self.device.poll_device(pairing_code=pairing["pairing_code"])["event"]
+        token = secrets.token_urlsafe(32)
+        grants = {"screen": True, "commands": False, "repair": False, "control": False}
+        self.device.decide_pairing(pairing["pairing_code"], event["request_id"], True, token, grants=grants)
+        session = next(item for item in self.supporter.supporter_list_devices() if item["device_id"] == pairing["device_id"])
+        self.assertEqual(session["grants"], grants)
+        with self.assertRaisesRegex(RuntimeError, "not enabled"):
+            self.supporter.supporter_run_diagnostic(pairing["device_id"], "system_summary")
+        with self.assertRaisesRegex(RuntimeError, "not enabled"):
+            self.supporter.supporter_run_command(pairing["device_id"], "echo blocked")
+        self.device.pause_assistance(token, True)
+        self.device.pause_assistance(token, False)
+        self.assertEqual(self.device.poll_device(device_token=token)["control_paused"], False)
+        self.device.end_device_session(token)
+
+    def test_pause_revokes_an_approved_action_before_output_is_shared(self):
+        assist_game = type("Game", (), {"id": "in-flight", "name": "In-Flight"})()
+        pairing = self.device.start_pairing(assist_game, session_mode="assistance")
+        self.supporter.supporter_pair(pairing["pairing_code"])
+        event = self.device.poll_device(pairing_code=pairing["pairing_code"])["event"]
+        token = secrets.token_urlsafe(32)
+        self.device.decide_pairing(pairing["pairing_code"], event["request_id"], True, token,
+                                   grants={"screen": True, "commands": True, "repair": True, "control": True})
+        request = self.supporter.supporter_run_command(pairing["device_id"], "echo blocked")
+        event = self.device.poll_device(device_token=token)["event"]
+        self.device.decide_assistance(token, event["request_id"], True)
+        self.device.pause_assistance(token, True)
+        self.assertEqual(self.supporter.supporter_get_assistance_result(request["request_id"])["status"], "rejected")
+        with self.assertRaisesRegex(RuntimeError, "has not approved"):
+            self.device.publish_assistance_result(token, request["request_id"], {"stdout": "blocked"})
+        self.device.end_device_session(token)
+
     def test_wrong_pairing_code_does_not_consume_the_valid_code(self):
         pairing = self.device.start_pairing(type("Game", (), {"id": "wrong", "name": "Wrong"})())
         wrong = "not-a-real-pairing-code-000000"
@@ -250,7 +286,8 @@ class RemoteSupportRelayTests(unittest.TestCase):
             supporter.supporter_pair(pairing["pairing_code"])
             event = device.poll_device(pairing_code=pairing["pairing_code"])["event"]
             token = secrets.token_urlsafe(32)
-            device.decide_pairing(pairing["pairing_code"], event["request_id"], True, token)
+            device.decide_pairing(pairing["pairing_code"], event["request_id"], True, token,
+                                  grants={"screen": True, "commands": True, "repair": True, "control": True})
             pairing["token"] = token
             sessions.append(pairing)
         self.assertEqual(len(supporter.supporter_list_devices()), 2)

@@ -42,8 +42,8 @@ let server;
 let testClientIp = "127.0.0.1";
 let testIpCounter = 1;
 
-async function accessToken(sub = ownerSubject, scope = env.OAUTH_SCOPE) {
-  const claims = { iss: env.OAUTH_ISSUER, aud: env.OAUTH_AUDIENCE, sub, email: "supporter@example.test", email_verified: true, scope, iat: Math.floor(currentTime / 1000), exp: Math.floor(currentTime / 1000) + 3600 };
+async function accessToken(sub = ownerSubject, scope = env.OAUTH_SCOPE, audience = env.OAUTH_AUDIENCE) {
+  const claims = { iss: env.OAUTH_ISSUER, aud: audience, sub, email: "supporter@example.test", email_verified: true, scope, iat: Math.floor(currentTime / 1000), exp: Math.floor(currentTime / 1000) + 3600 };
   const head = base64url(Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "test-key" })));
   const body = base64url(Buffer.from(JSON.stringify(claims)));
   const signed = `${head}.${body}`;
@@ -88,7 +88,7 @@ async function pairDevice(gameId = "puzzle", gameName = "Puzzle Game") {
   return { pairing, claimed, device, token };
 }
 
-async function pairAssistance(gameId = "auto", gameName = "Auto Game", grants = {}) {
+async function pairAssistance(gameId = "auto", gameName = "Auto Game", grants = { screen: true, commands: true, repair: true, control: true }) {
   const pairing = await post("/v1/device/pairing", { game_id: gameId, game_name: gameName, session_mode: "assistance" });
   const pending = new DeviceClient(pairing.pairing_code);
   await tool("pair_device", { pairing_code: pairing.pairing_code }, accessToken(ownerSubject, "game-support:remote-assist"));
@@ -220,6 +220,18 @@ test("OAuth auth, resource challenge, and owner isolation reject unauthorized su
   await assert.rejects(() => post("/v1/device/poll", { pairing_code: "bad-pairing-code-123456" }), { status: 401 });
 });
 
+test("OAuth accepts URL audience with a trailing slash and advertises diagnostics only", async () => {
+  const slashAudienceToken = await accessToken(ownerSubject, "game-support:diagnostics", `${env.OAUTH_AUDIENCE}/`);
+  const response = await post("/mcp", { jsonrpc: "2.0", id: 5, method: "tools/list" }, slashAudienceToken);
+  assert.equal(response.result.tools.some((item) => item.name === "request_diagnostics"), true);
+  assert.equal(response.result.tools.some((item) => item.name === "run_remote_command"), false);
+
+  const metadata = await fetch(`${origin}/.well-known/oauth-protected-resource`);
+  assert.equal(metadata.status, 200);
+  const data = await metadata.json();
+  assert.deepEqual(data.scopes_supported, ["game-support:diagnostics"]);
+});
+
 test("pairing and diagnostics request rate limits return 429", async () => {
   for (let i = 0; i < 5; i++) await post("/v1/device/pairing", { game_id: `rate-${i}`, game_name: `Rate ${i}` });
   await assert.rejects(() => post("/v1/device/pairing", { game_id: "rate-over", game_name: "Rate Over" }), { status: 429 });
@@ -260,7 +272,7 @@ test("remote assistance requires its own OAuth scope, an assistance pairing, and
   const pairEvent = (await pending.poll()).event;
   assert.equal(pairEvent.session_mode, "assistance");
   const deviceToken = base64url(crypto.getRandomValues(new Uint8Array(32)));
-  await pending.decidePairing(pairEvent.request_id, true, deviceToken, { screen: false, commands: true, repair: true, control: true });
+  await pending.decidePairing(pairEvent.request_id, true, deviceToken, { screen: true, commands: true, repair: true, control: true });
   const device = new DeviceClient(); device.deviceToken = deviceToken;
   const bothScopes = accessToken(ownerSubject, "game-support:diagnostics game-support:remote-assist");
   await assert.rejects(() => tool("request_diagnostics", { device_id: pairing.device_id }, bothScopes), /diagnostics-only session/);
@@ -413,9 +425,9 @@ test("a wrong pairing code is rejected without consuming the valid code", async 
   await pending.decidePairing(event.request_id, false);
 });
 
-test("an active assistance session automatically allows every capability", async () => {
+test("an active assistance session applies the capabilities explicitly approved by its owner", async () => {
   const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
-  const { pairing, device } = await pairAssistance("all", "All Capabilities", { screen: false, commands: false, repair: false, control: false });
+  const { pairing, device } = await pairAssistance("all", "All Capabilities", { screen: true, commands: true, repair: true, control: true });
   const listed = (await tool("list_devices", {}, assistanceToken)).devices;
   assert.deepEqual(listed[0].grants, { screen: true, commands: true, repair: true, control: true });
   assert.equal(listed[0].control_paused, false);
@@ -437,6 +449,31 @@ test("an active assistance session automatically allows every capability", async
     assert.equal(got.status, "ready");
     if (expectResult) assert.deepEqual(got, { status: "ready", result });
   }
+  await post("/v1/device/end", { device_token: device.deviceToken });
+});
+
+test("unapproved assistance capabilities remain unavailable", async () => {
+  const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
+  const { pairing, device } = await pairAssistance("selected", "Selected Capabilities", { screen: true, commands: false, repair: false, control: false });
+  const session = (await tool("list_devices", {}, assistanceToken)).devices.find((item) => item.device_id === pairing.device_id);
+  assert.deepEqual(session.grants, { screen: true, commands: false, repair: false, control: false });
+  await assert.rejects(() => tool("run_remote_diagnostic", { device_id: pairing.device_id, operation: "system_summary" }, assistanceToken), /not enabled/);
+  await assert.rejects(() => tool("run_remote_command", { device_id: pairing.device_id, command: "echo blocked" }, assistanceToken), /not enabled/);
+  await assert.rejects(() => tool("send_remote_input", { device_id: pairing.device_id, action: "key", key: "ENTER" }, assistanceToken), /not enabled/);
+  await tool("pause_remote_control", { device_id: pairing.device_id }, assistanceToken);
+  assert.equal((await device.pause(false)).status, "active", "owner can resume a session even without input-control permission");
+  await post("/v1/device/end", { device_token: device.deviceToken });
+});
+
+test("device pause revokes an already-approved action before it can publish output", async () => {
+  const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
+  const { pairing, device } = await pairAssistance("pause-flight", "Pause In Flight");
+  const request = await tool("run_remote_command", { device_id: pairing.device_id, command: "echo should not publish" }, assistanceToken);
+  const event = (await device.poll()).event;
+  await device.assistanceDecision(event.request_id, true);
+  await device.pause(true);
+  assert.equal((await tool("get_remote_assistance_result", { request_id: request.request_id }, assistanceToken)).status, "rejected");
+  await assert.rejects(() => device.assistanceResult(request.request_id, { stdout: "blocked" }), /has not approved/);
   await post("/v1/device/end", { device_token: device.deviceToken });
 });
 

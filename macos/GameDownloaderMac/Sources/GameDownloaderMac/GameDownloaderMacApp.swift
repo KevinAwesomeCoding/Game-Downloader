@@ -15,5 +15,14 @@ struct GameDownloaderMacApp: App {
                 .preferredColorScheme(.dark)
         }
         .windowResizability(.contentSize)
+
+        Window("Mac Remote Assistance", id: "mac-remote-support") {
+            MacRemoteSupportWindow(model: model)
+                .frame(minWidth: 560, minHeight: 560)
+                .preferredColorScheme(.dark)
+        }
+        .defaultSize(width: 620, height: 720)
+        .windowResizability(.contentSize)
+        .windowLevel(.floating)
     }
 }

@@ -211,6 +211,7 @@ info={
     "CFBundleVersion":"1",
     "LSMinimumSystemVersion":"14.0",
     "NSHighResolutionCapable":True,
+    "NSScreenCaptureUsageDescription":"Game Installer captures a selected window or display only during a remote assistance session that you start and approve.",
 }
 with open(sys.argv[1],"wb") as f: plistlib.dump(info,f)
 PY

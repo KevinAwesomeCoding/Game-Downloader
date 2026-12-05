@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class AppModel: ObservableObject {
+    @Published var remoteSupport = MacRemoteSupportController()
     @Published var games: [Game] = []
     @Published var readiness: ReadinessReport?
     @Published var readinessError: String?
@@ -627,6 +628,7 @@ private enum InstallerPage: String, CaseIterable {
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openWindow) private var openWindow
     @State private var page: InstallerPage = .library
     @State private var pageDirection: CGFloat = 1
     @State private var search = ""
@@ -1293,6 +1295,18 @@ struct ContentView: View {
                         Toggle("Automatically retry failed downloads", isOn: $model.autoRetryDownloads)
                         Text("Retries download errors with increasing waits and resumes from saved partial files. Stop the job at any time from Downloads.")
                             .font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GroupBox("Remote support") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Start a consent-controlled support session for this Mac. Diagnostics reports require approval each time; screen sharing, mouse and keyboard, and shell commands are separate permissions. macOS may ask for Screen Recording or Accessibility access.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button {
+                            openWindow(id: "mac-remote-support")
+                        } label: {
+                            Label("Open Mac Remote Assistance", systemImage: "macbook.and.iphone")
+                        }
+                        .buttonStyle(.borderedProminent)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 GroupBox("Game catalog") {

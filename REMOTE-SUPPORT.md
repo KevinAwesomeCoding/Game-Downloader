@@ -1,20 +1,19 @@
 # Remote diagnostics and Windows assistance
 
-## Current source update (not deployed)
+## Current implementation status (2026-12-05)
 
-This branch makes the Windows remote-assistance session less repetitive. The
-hosted Worker has **not** been deployed with these changes; the live deployment
-still runs the previous per-action approval behavior until an explicit deploy
-is requested.
+Windows remote assistance and the Cloudflare relay are deployed from an earlier
+release. The macOS device workflow described below is new local source in this
+branch only. It has not been built or tested on a Mac and has not been released.
+No services were deployed during this work.
 
 - Pairing uses a cryptographically random one-time code. Codes are short-lived
   (five minutes), single-use, and rate-limited by the hosted Worker. The code is
   invalidated when pairing ends.
-- The owner starts the session and confirms the authenticated supporter once.
-  After that, the active session automatically allows window listing,
-  screenshots, fixed diagnostics, PowerShell commands, and mouse/keyboard
-  input. There are no per-screenshot, per-command, or per-input approval
-  dialogs.
+- The owner starts the session and chooses requested capabilities while
+  confirming the authenticated supporter. The device owner also approves each
+  queued assistance action locally before it runs. Shell requests display the
+  exact command for review.
 - The session window stays visible with the supporter identity, enabled
   capabilities, live status, and immediate **Pause access** / **Disconnect**
   controls. Pause blocks every remote action locally and synchronizes the
@@ -23,9 +22,9 @@ is requested.
 - Commands run only inside the authenticated, owner-started session with Game
   Installer's current Windows token. There is no unauthenticated shell, and no
   bypass of Windows sign-in, UAC, or the secure desktop.
-- The diagnostics-only flow is unchanged: each diagnostics report still needs a
-  local approval and logs remain a separate opt-in. macOS behavior is
-  unchanged.
+- The diagnostics-only flow is unchanged: each diagnostics report still needs
+  local approval and logs remain a separate opt-in. The new macOS flow follows
+  the same consent model but still needs a Mac build and live verification.
 
 ## Two separate session types
 
@@ -39,8 +38,8 @@ Installed-game context menus also retain a game-specific entry. Both use the
 separate assistance pairing mode and require the separate
 `game-support:remote-assist` OAuth permission; they do not inherit the
 diagnostics permission. General sessions appear to the supporter as “Windows
-PC (general assistance)”. After one owner confirmation, the active session
-enables these capabilities automatically:
+PC (general assistance)”. The owner grants capabilities at pairing and approves
+each requested action on the device before it runs:
 
 - **Window titles and screenshots:** the supporter can list visible titled
   windows and capture one screenshot of a currently visible window by its
@@ -86,14 +85,13 @@ applications while the session is active.
    source. The Worker stores only the code hash, plus the Auth0 supporter
    identity and device token hash.
 2. A supporter calls `pair_device` in an authenticated Codex MCP connection.
-   The device owner confirms the authenticated supporter once. For a Windows
-   assistance session, the Worker enables the full capability set for that
-   active session. The Worker rejects assistance actions on diagnostics
-   sessions, without the separate OAuth scope, or while the session is paused.
+   The device owner reviews the supporter and selectively grants capabilities.
+   Assistance remains separate from diagnostics-only pairing and requires the
+   separate OAuth scope.
 3. The Codex MCP tools queue a typed request in the Durable Object. The device
-   polls, automatically accepts the request while the session is active and not
-   paused, performs the operation, and returns the bounded result. There are no
-   per-action owner dialogs.
+   polls and shows the requested operation; the owner approves or rejects that
+   action locally. Only then does it run and return a bounded result. Pause and
+   disconnect revoke queued or in-flight results.
 4. A supporter retrieves the result once through MCP; screenshot results are
    returned as MCP image content. Actions expire after one minute. Sessions
    expire after one hour without a device poll; unused pairing codes expire
@@ -105,15 +103,16 @@ typed actions, short-lived results, and failed-pairing rate counters. The local
 Python relay mirrors the assistance protocol for two-client development tests
 and is loopback-only. `remote_support/windows_assistance.py` contains the
 Windows screen/window, read-only query, PowerShell, and input adapters. The
-assistance UI is optional; the existing macOS app remains unchanged, and this
-mode is not available on macOS.
+Windows assistance UI is integrated. The native macOS app now has local source
+for diagnostics and remote assistance, including per-action approval, but its
+UI and native APIs have not been compiled or verified on macOS.
 
 PowerShell commands run through the published WinReach MCP server as a private
 local stdio child process. The remote Codex MCP connection still terminates at
 Game Installer's Worker; WinReach does not open an HTTP listener or Cloudflare
 tunnel. The helper starts WinReach only after the owner has started and
-confirmed the assistance session, and output is returned automatically as part
-of that session. The Windows packaging pipeline bundles Node.js 24 and the
+confirmed the assistance session, and output is returned only after the device
+owner approves the individual command request. The Windows packaging pipeline bundles Node.js 24 and the
 pinned `winreach-mcp` `0.2.1` runtime, so recipients do not need Node.js
 installed. The bundled runtime is Node.js 24 or newer. Its MIT license is
 included at `remote_support/winreach/LICENSE`.
@@ -130,18 +129,21 @@ notes.
 
 ## State and verification
 
-### Live hosted deployment (previous behavior)
+### Live hosted deployment (checked 2026-12-05)
 
-The Cloudflare Worker is still deployed at
-`https://game-installer-support.kevinanil5.workers.dev` (version
-`b9b4826e-c9b1-4e12-b183-296692ffdc35`). That deployment predates this source
-update and still runs the previous per-action approval behavior. It has **not**
-been redeployed with the longer one-time code or automatic full-session access. The
-live OAuth resource metadata advertises both diagnostics and remote-assistance
-scopes, unauthenticated `POST /mcp` returns 401 with the OAuth resource
-challenge, and Auth0 defines the separate remote-assistance permission for the
-existing supporter account. Those hosted synthetic-client checks covered the
-older flow only.
+The Worker at `https://game-installer-support.kevinanil5.workers.dev` is on
+version `bbf22930-bdb6-40d0-83b1-96bef62813c2`. A read-only check confirmed its
+protected-resource metadata identifies the existing Auth0 issuer and advertises
+`game-support:diagnostics`; an unauthenticated `POST /mcp` receives HTTP 401.
+The connected Codex MCP tool catalog currently exposes the remote-assistance
+tools, which indicates this Codex connection has the separate remote-assist
+authorization. Its live `list_devices` call currently returns no active device.
+OpenCode's separate OAuth grant is diagnostics-only; it needs its own
+`game-support:remote-assist` authorization and re-login to use assistance.
+
+No Mac client code is deployed. No Cloudflare or Auth0 settings were changed as
+part of this Mac implementation. Do not interpret local simulator tests as a
+hosted two-computer test.
 
 ### New source tests (local, not hosted)
 
@@ -151,7 +153,7 @@ The local Python relay and the Worker test harness now verify:
 - wrong, expired, and already-used pairing claims;
 - the hosted Worker's existing pairing/poll rate limits;
 - single-use pairing and concurrent independent sessions;
-- automatic full-session access after one owner confirmation;
+- explicit pairing grants and per-action owner approval;
 - window listing, screenshot, fixed diagnostics, command, and input task paths;
 - Pause blocking every capability, not only input;
 - disconnect and credential revocation;
@@ -164,18 +166,17 @@ window enumeration, a real primary-screen JPEG capture, mouse click plus text
 and key delivery into an isolated temporary window, and local Pause blocking.
 It did not verify delivery across two physical computers, another Windows
 version, a non-admin recipient, multi-monitor coordinate mapping, or behavior
-against UAC/secure-desktop prompts (which must never be automated). The older
-diagnostics-only flow was previously tested between two computers; that does
-not verify the new automatic assistance flow.
+against UAC/secure-desktop prompts (which must never be automated). Historical
+diagnostics-only two-computer testing does not verify the assistance flow.
 
 ## Cloudflare and Auth0 setup
 
-The previous Worker version was deployed to the existing Cloudflare Free
-account using its existing `workers.dev` hostname, Durable Object binding, and
-secrets (version `b9b4826e-c9b1-4e12-b183-296692ffdc35`). The current source
-changes are **not** deployed. Deploying them later should not require a new
-secret or Durable Object migration; roll out and verify explicitly when
-requested. Do not deploy automatically from this branch.
+The Worker remains on the existing Cloudflare account, `workers.dev` hostname,
+Durable Object binding, and secrets; the currently observed deployed version is
+`bbf22930-bdb6-40d0-83b1-96bef62813c2`. This turn did not deploy anything.
+The new Mac client is local source. Check the live `wrangler deployments list`
+again before any future publish rather than assuming the deployed version has
+changed with this working tree.
 
 ### Auth0
 
@@ -194,11 +195,10 @@ Auth0 documents the API permission and RBAC controls in its
 ### Worker and Codex MCP
 
 From `remote_support/cloudflare/`, `wrangler whoami` confirms the configured
-Cloudflare account. The deployed version has been checked: resource metadata
-lists both scopes, unauthenticated `/mcp` returns 401 with a Bearer resource
-challenge, and the configured Codex OAuth token successfully calls
-`list_devices` (currently empty). The existing secrets were confirmed present
-by name only; their values were not read.
+Cloudflare account. Resource metadata currently advertises the diagnostics
+scope, unauthenticated `/mcp` returns 401, the connected Codex MCP catalog
+contains the assistance tools, and `list_devices` returns an empty list. No
+secret values were read.
 
 ```powershell
 wrangler --version
@@ -273,19 +273,19 @@ production workerd instance.
 1. Build a Windows test executable from this branch. The previously noted
    `GameInstaller-RemoteAssist-Test.exe` predates the automatic-access change,
    so do not use it to verify this behavior.
-2. Deploy the updated Worker only when explicitly requested; the live Worker
-   still has the old behavior.
+2. The live Worker is deployed, but this local Mac client is not. Do not use the
+   existing Windows installer to test the new Mac UI.
 3. On the other Windows computer, right-click an installed game and choose
    **Start Windows remote assistance…**. Start a session and share the
    five-minute one-time code with the supporter.
 4. In the authenticated Codex chat, call `pair_device` with the code and have the
    device owner confirm the supporter once.
-5. Without further local prompts, test window listing, a screenshot, and
-   `system_summary`/`running_processes`. Retrieve each result with
+5. For each window list, screenshot, diagnostic, or command request, approve or
+   reject it locally before the helper performs it. Retrieve each result with
    `get_remote_assistance_result`.
 6. Run a harmless command such as
    `Get-Process | Select-Object -First 3 Name, Id` and retrieve bounded stdout,
-   stderr, and exit code. Confirm output is shared automatically.
+   stderr, and exit code only after approving the displayed command on-device.
 7. Test one harmless mouse/keyboard action in a disposable app, verify the
    visible session status, click **Pause access** and confirm every capability is
    blocked, resume, then **Disconnect** and confirm the credential is revoked.
@@ -303,18 +303,18 @@ python -m unittest tests.test_remote_support_relay
 python -m unittest tests.test_owned_games_ui
 ```
 
-On 2026-12-04 after this source update, `python -m unittest discover -s tests -v`
-passed all 136 Python tests and `node --test
-remote_support/cloudflare/test/worker.test.mjs` passed all 15 Worker tests. A
+On 2026-12-04 an earlier source update passed 136 Python tests and 15 Worker
+tests. In the current work, the focused Python relay suite passes 15 tests and
+`node --test remote_support/cloudflare/test/worker.test.mjs` passes 18 Worker tests. A
 real local Windows adapter check also exercised system summary, processes,
 visible windows, a primary-screen JPEG, mouse/text/key delivery into an isolated
 temporary window, and Pause blocking. No two-computer test has been performed.
 
 The two-client local relay integration test includes an actual local Windows
 system-summary operation and, when PowerShell is available, an actual harmless
-`Write-Output` command after the single assistance-session confirmation. Worker
-tests simulate separate device and supporter clients, automatic capability
-activation, pause blocking, disconnect/revocation, diagnostics-only per-report
-approval, rate limiting, and validation. For visual/input API work, use only an
+`Write-Output` command after device consent. Worker tests simulate separate
+device and supporter clients, capability selection, per-action owner approval,
+pause blocking, disconnect/revocation, diagnostics-only per-report approval,
+rate limiting, and validation. For visual/input API work, use only an
 isolated temporary window and restore the previous foreground window. Do not
 run control tests against the user's ordinary apps.

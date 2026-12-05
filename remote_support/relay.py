@@ -69,13 +69,15 @@ class RelayState:
                 device["status"] = "ended"
                 device["token"] = None
         for request_id, request in list(self.requests.items()):
-            if now - request["created_at"] > REQUEST_TTL or request["status"] in ("rejected", "read", "expired"):
+            if now - request["created_at"] > REQUEST_TTL or request["status"] in ("read", "rejected", "expired"):
                 device = self.devices.get(request["device_id"])
                 if device and device.get("pending_request") == request_id:
                     device["pending_request"] = None
                 del self.requests[request_id]
         for request_id, request in list(self.assistance.items()):
-            if now - request["created_at"] > 60 or request["status"] in ("rejected", "expired"):
+            if request.get("status") == "ready" and request.get("expires_at", now + 1) <= now:
+                request.update({"status": "expired", "result": None})
+            if now - request["created_at"] > REQUEST_TTL:
                 device = self.devices.get(request["device_id"])
                 if device and device.get("pending_request") == request_id:
                     device["pending_request"] = None
@@ -167,15 +169,19 @@ class RelayState:
             if device["status"] != "consent_pending":
                 raise ValueError("Pairing request is no longer active")
             is_assistance = device.get("session_mode") == "assistance"
+            requested = payload.get("grants") if isinstance(payload.get("grants"), dict) else {}
             device.update({
                 "status": "active",
                 "token_hash": token_hash,
                 "pairing_code": None,
                 "last_seen": self.clock(),
-                # The owner starts an assistance session once; after pairing,
-                # every remote capability is active until they pause or disconnect.
-                "grants": {"screen": is_assistance, "commands": is_assistance,
-                           "repair": is_assistance, "control": is_assistance},
+                # Capability grants come from the owner's explicit consent UI.
+                # Diagnostics sessions never inherit assistance permissions.
+                "grants": ({"screen": requested.get("screen") is True,
+                            "commands": requested.get("commands") is True,
+                            "repair": requested.get("repair") is True,
+                            "control": requested.get("control") is True} if is_assistance else
+                           {"screen": False, "commands": False, "repair": False, "control": False}),
                 "control_paused": not is_assistance,
             })
             return {"status": "active"}
@@ -327,12 +333,12 @@ class RelayState:
     def device_pause_control(self, payload):
         with self.lock:
             device = self._device_from_credentials(payload)
-            if not device.get("grants", {}).get("control"): raise ValueError("Interactive control is not enabled")
             device["control_paused"] = bool(payload.get("paused", True))
             if device["control_paused"] and device.get("pending_request"):
                 pending = self.assistance.get(device["pending_request"])
-                if pending and pending["status"] == "pending":
-                    pending["status"] = "rejected"; device["pending_request"] = None
+                if pending and pending["status"] in ("pending", "approved"):
+                    pending["status"] = "rejected"; pending["result"] = None
+                device["pending_request"] = None
             return {"status": "paused" if device["control_paused"] else "active"}
 
     def supporter_list_devices(self):
