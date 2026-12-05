@@ -6179,7 +6179,8 @@ class RemoteAssistanceDialog(QDialog):
     def __init__(self, game, parent=None):
         super().__init__(parent)
         self.game = game; self.worker = None
-        self.setWindowTitle(f"Remote assistance — {game.name}")
+        self.game_name = game.name if game is not None else "Windows PC (general assistance)"
+        self.setWindowTitle("Remote assistance — " + self.game_name)
         self.resize(690, 420)
         root = QVBoxLayout(self)
         intro = QLabel(
@@ -6223,7 +6224,8 @@ class RemoteAssistanceDialog(QDialog):
         self.status.setText("Contacting relay…"); self.worker.start()
 
     def _pairing_prompt(self, request):
-        dialog = AssistanceGrantDialog(request, request.get("game_name", self.game.name), self)
+        game_name = request.get("game_name") or self.game_name
+        dialog = AssistanceGrantDialog(request, game_name, self)
         allowed = dialog.exec() == QDialog.DialogCode.Accepted
         grants = dialog.grants() if allowed else {"screen": False, "commands": False, "repair": False, "control": False}
         if allowed:
@@ -6789,6 +6791,25 @@ class MainWindow(QMainWindow):
         subtitle.setObjectName("UpdatedLabel")
         lay.addWidget(subtitle)
         lay.addSpacing(12)
+
+        if sys.platform == "win32":
+            assistance_title = QLabel("Windows Remote Assistance")
+            assistance_title.setObjectName("SectionTitle")
+            lay.addWidget(assistance_title)
+            assistance_hint = QLabel(
+                "Start a general Windows support session without selecting a game. "
+                "The supporter must pair with your one-time code, and you approve "
+                "the requested access on this computer."
+            )
+            assistance_hint.setObjectName("SubInfo")
+            assistance_hint.setWordWrap(True)
+            lay.addWidget(assistance_hint)
+            self.general_remote_assistance_btn = QPushButton("Start Windows Remote Assistance")
+            self.general_remote_assistance_btn.setObjectName("PrimaryButton")
+            self.general_remote_assistance_btn.setMaximumWidth(320)
+            self.general_remote_assistance_btn.clicked.connect(self._start_general_remote_assistance)
+            lay.addWidget(self.general_remote_assistance_btn)
+            lay.addSpacing(8)
 
         self.auto_retry_check = QCheckBox("Automatically retry failed downloads")
         self.auto_retry_check.setChecked(bool(load_prefs().get("auto_retry_downloads", True)))
@@ -7601,6 +7622,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Windows only", "Remote assistance is available only in the Windows Game Installer.")
             return
         RemoteAssistanceDialog(game, self).exec()
+
+    def _start_general_remote_assistance(self):
+        if sys.platform != "win32":
+            QMessageBox.information(self, "Windows only", "Remote assistance is available only in the Windows Game Installer.")
+            return
+        RemoteAssistanceDialog(None, self).exec()
 
     def _launch_owned_game(self, game):
         root = os.path.abspath(os.path.join(default_game_directory(), game.safe_folder_name))

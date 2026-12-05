@@ -64,7 +64,11 @@ class RelayClient:
             raise RelayConnectionError("Could not reach the support relay") from exc
 
     def start_pairing(self, game, session_mode="diagnostics"):
-        return self.post("/v1/device/pairing", {"game_id": game.id, "game_name": game.name, "session_mode": session_mode})
+        if game is None:
+            game_id, game_name = "windows-general", "Windows PC (general assistance)"
+        else:
+            game_id, game_name = game.id, game.name
+        return self.post("/v1/device/pairing", {"game_id": game_id, "game_name": game_name, "session_mode": session_mode})
 
     def poll_device(self, *, pairing_code=None, device_token=None):
         return self.post("/v1/device/poll", {"pairing_code": pairing_code, "device_token": device_token})

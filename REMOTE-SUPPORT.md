@@ -33,10 +33,14 @@ Game Installer keeps **Remote diagnostics** as its existing diagnostics-only
 session. A paired supporter may request a report; the device owner approves
 each report and logs are separately opt-in.
 
-The Windows-only **Remote assistance** entry is a separate pairing mode and
-requires the separate `game-support:remote-assist` OAuth permission. It does
-not inherit the diagnostics permission. After one owner confirmation, the
-active session enables these capabilities automatically:
+Windows has a general-purpose **Start Windows Remote Assistance** button in
+Settings, so the owner can start PC troubleshooting without selecting a game.
+Installed-game context menus also retain a game-specific entry. Both use the
+separate assistance pairing mode and require the separate
+`game-support:remote-assist` OAuth permission; they do not inherit the
+diagnostics permission. General sessions appear to the supporter as “Windows
+PC (general assistance)”. After one owner confirmation, the active session
+enables these capabilities automatically:
 
 - **Window titles and screenshots:** the supporter can list visible titled
   windows and capture one screenshot of a currently visible window by its

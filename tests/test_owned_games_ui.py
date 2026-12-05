@@ -294,6 +294,28 @@ class OwnedGamesTests(unittest.TestCase):
         self.assertFalse(dialog.disconnect_button.isEnabled())
         self.assertTrue(dialog.start_button.isEnabled())
 
+    def test_settings_exposes_general_windows_remote_assistance(self):
+        button = self.window.general_remote_assistance_btn
+        self.assertEqual(button.text(), "Start Windows Remote Assistance")
+        opened = []
+
+        class Dialog:
+            def __init__(self, game, parent):
+                opened.append((game, parent))
+
+            def exec(self):
+                return QDialog.DialogCode.Rejected
+
+        with patch("main.RemoteAssistanceDialog", Dialog):
+            button.click()
+        self.assertEqual(opened, [(None, self.window)])
+
+    def test_remote_assistance_dialog_uses_general_windows_target_without_game(self):
+        dialog = RemoteAssistanceDialog(None)
+        self.assertEqual(dialog.windowTitle(), "Remote assistance — Windows PC (general assistance)")
+        self.assertEqual(dialog.game_name, "Windows PC (general assistance)")
+        self.assertEqual(dialog.status.text(), "Not connected")
+
     def test_remote_assistance_confirmation_enables_full_access_and_pause_is_immediate(self):
         grants = AssistanceGrantDialog({"supporter_name": "Kevin"}, self.game.name)
         self.assertEqual(grants.grants(), {"screen": True, "commands": True, "repair": True, "control": True})
@@ -316,7 +338,7 @@ class OwnedGamesTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         self.addCleanup(server.server_close); self.addCleanup(server.shutdown); self.addCleanup(thread.join, 2)
         supporter = RelayClient(f"http://127.0.0.1:{server.server_port}", supporter_token="assist-test-token")
-        dialog = RemoteAssistanceDialog(self.game); self.addCleanup(dialog.close)
+        dialog = RemoteAssistanceDialog(None); self.addCleanup(dialog.close)
         dialog.relay_url.setText(f"http://127.0.0.1:{server.server_port}")
 
         class ApprovedGrant:
@@ -340,6 +362,8 @@ class OwnedGamesTests(unittest.TestCase):
             while time.monotonic() < deadline and not devices:
                 self.app.processEvents(); devices = supporter.supporter_list_devices(); time.sleep(0.02)
             self.assertEqual(len(devices), 1)
+            self.assertEqual(devices[0]["game_id"], "windows-general")
+            self.assertEqual(devices[0]["game_name"], "Windows PC (general assistance)")
             self.assertEqual(devices[0]["session_mode"], "assistance")
             self.assertEqual(devices[0]["grants"], {"screen": True, "commands": True, "repair": True, "control": True})
             self.assertFalse(devices[0]["control_paused"])

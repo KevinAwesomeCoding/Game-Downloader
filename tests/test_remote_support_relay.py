@@ -41,6 +41,14 @@ class RemoteSupportRelayTests(unittest.TestCase):
         self.assertEqual(retried["status"], "active")
         return pairing, claimed, device_token
 
+    def test_general_assistance_pairing_uses_windows_target_without_game_selection(self):
+        pairing = self.device.start_pairing(None, session_mode="assistance")
+        device = self.state.devices[pairing["device_id"]]
+        self.assertEqual(device["game_id"], "windows-general")
+        self.assertEqual(device["game_name"], "Windows PC (general assistance)")
+        self.assertEqual(device["session_mode"], "assistance")
+        self.device.cancel_pairing(pairing["pairing_code"])
+
     def test_pair_and_retrieve_report_between_two_authenticated_clients(self):
         pairing, claimed, device_token = self.pair_device_with_explicit_consent()
         self.assertEqual(claimed["status"], "awaiting_device_approval")
