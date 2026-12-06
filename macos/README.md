@@ -168,44 +168,93 @@ open "$HOME/Applications/Game Installer Preview.app"
 
 The build first refreshes the bundled Highball helper when its local Steam integration
 patch changes, then copies the current catalog and readiness scripts into Swift package
-resources, along with the Mac backend, compiles the SwiftUI app, and ad-hoc signs a local preview. It
-preserves the previous preview in `~/Applications` when rebuilding. The live
+resources, along with the Mac backend, compiles the SwiftUI app, and signs a local preview.
+It preserves the previous preview under
+`~/Library/Application Support/Game Installer Preview/Previous Builds` when rebuilding,
+outside Launch Services' app search location and without an `.app` suffix. It automatically
+uses an installed Apple Development identity, then a Developer ID Application identity;
+set `APP_SIGNING_IDENTITY` to override that choice, or set it to `-` to force ad-hoc
+signing. A stable identity keeps the app's designated requirement consistent across
+builds. Ad-hoc signing ties that requirement to one build, so macOS privacy grants may
+need approval again after rebuilding. Moving to a different signing identity also
+requires a new owner grant. A Screen Recording or Accessibility entry named with the
+`.app-backup` entry belongs to a preserved old build, not the current preview. The
+preview bundle uses the unique identifier
+`com.kevinawesomecoding.GameInstallerPreview.RemoteAssistance` so its TCC identity
+does not collide with older preserved preview bundles that used the same display name
+and prior identifier. The
+builder now refuses to replace a preview while its process is running: moving a live
+bundle can cause macOS to associate a TCC prompt with the backup path.
+Quit Game Installer Preview before rebuilding. An ad-hoc preview is not signed with an
+Apple Developer identity or notarized for distribution. The live
 readiness check currently calls `python3`; the packaged consumer app will need
-a bundled runtime or a native Swift implementation. The preview is not signed
-or notarized for distribution.
+a bundled runtime or a native Swift implementation.
 
-## Remote diagnostics and assistance (new, unverified Mac source)
+## Remote diagnostics and assistance (local Mac build)
 
 The Settings bar now includes **Open Mac Remote Assistance**. A Mac owner can
 start either diagnostics-only pairing or a separate assistance session for
 this Mac or a selected owned game. Pairing displays the existing five-minute
 one-time code. The owner reviews the authenticated supporter and independently
-selects screen capture, fixed diagnostics, shell commands, and input. Each
-assistance action then appears in the persistent session window for a separate
-approve/decline decision; shell commands show their exact text before running.
-Pause blocks new actions, cancels the active shell process, and syncs pause to
-the relay. Disconnect revokes the device credential. Closing the session window
-also disconnects.
+selects screen capture, fixed diagnostics, shell commands, and input. Requests
+within the selected capabilities run automatically for that session without
+per-action prompts. Requests outside the granted capabilities are rejected.
+Shell commands run as the Mac user without administrator elevation. Pause blocks
+new actions, cancels the active shell process, and syncs pause to the relay.
+Disconnect revokes the device credential. Closing the session window also
+disconnects.
 
 Diagnostics reports require approval each time. Crash-report contents are not
 included. Recent Game Installer/Highball launch logs are limited to 48 KiB and
 remain unchecked unless the owner opts in for that specific report. The relay
 uses the same OAuth identity and pairing protocol as Windows. A diagnostics-only
 supporter grant cannot pair an assistance session; the supporter must have the
-separate `game-support:remote-assist` scope. The connected Codex MCP in the
-development environment exposes assistance tools; OpenCode's separate grant is
-currently diagnostics-only and needs its own authorization before assistance.
+separate `game-support:remote-assist` scope. Hosted two-computer operation has
+not yet been verified from macOS.
+
+The source now exposes a `remote_accessibility` supporter MCP tool for app-list,
+observe, press, and non-secure set-value requests. The local Worker and Mac
+client implement it together; the hosted relay does not expose this new tool
+until that source is separately reviewed and deployed.
 
 macOS Screen Recording is required for window listing and screenshots.
-Accessibility is required for mouse/keyboard input. The app asks macOS for
-these native permissions and explains where to enable them; it does not bypass
-the prompts, FileVault/login screens, or secure UI. If a permission is granted
-in System Settings after a session attempt, quit and reopen Game Installer and
-start a new session so the permission state is rechecked.
+Accessibility is required for app-scoped UI inspection and control; global
+mouse/keyboard events also require macOS event-posting permission. The app-scoped
+path can work while another app is frontmost: it uses `AXUIElement` to inspect
+and invoke controls in the named running app, without moving the pointer or
+deliberately activating that app. It is inspired by the public-API approach in
+[OpenComputer](https://github.com/00cyre/opencomputer), but uses an independent
+Swift implementation and the existing authenticated Game Installer relay. It
+lists running apps, returns a bounded Accessibility outline with short-lived
+element IDs, presses supported controls, and sets writable non-secure values.
+Secure fields, Game Installer itself, System Settings, and macOS authentication
+surfaces are excluded. Apps without useful Accessibility metadata still need
+the screenshot and mouse/keyboard path. This first pass does not yet have a
+foreground-restoration or same-window user-activity guard: an app may bring
+itself forward when it handles an Accessibility action, and some apps ignore
+background actions. Before pairing, the app
+requests only the native permissions required by the capabilities selected for
+that session from the current app build. Screen Recording availability is
+checked by capturing one small in-memory ScreenCaptureKit frame, the same
+capture API used by remote screenshots. On macOS 27.2.1, the legacy
+`CGPreflightScreenCaptureAccess()` returned `false` even while ScreenCaptureKit
+successfully captured a frame, so it is not used to gate screen actions. The
+owner can recheck access or continue with unavailable capabilities removed from
+the pairing request. Use the current
+`Game Installer Preview` entry matching the current app path and bundle identifier, not
+an archived build or an entry for the prior preview identifier. A toggle being
+on is not treated as proof: the app requires a real ScreenCaptureKit test frame. The
+app does not enable permissions for the owner or bypass macOS
+prompts, FileVault/login screens, or secure UI. If a permission is granted in
+System Settings but macOS has not refreshed it, quit and reopen Game Installer
+and start a new session so the permission state is rechecked.
 
-This code has not been compiled, run, packaged, or tested on macOS. This Windows
-workstation has no `swift` or `xcodebuild`. When a Mac is available, from the
-repository checkout run:
+The preview app was packaged locally earlier. The new Accessibility path has
+compiled, but has not yet been exercised against a running app. Local relay
+tests cover pairing, capability boundaries, queued actions, and pause/resume;
+they do not prove operation through the hosted relay. The hosted relay has not
+been verified with two real computers. On a Mac,
+build and open the local preview from the repository checkout with:
 
 ```sh
 swift test --package-path macos/GameDownloaderMac
@@ -213,19 +262,26 @@ bash macos/build_preview.sh
 open "$HOME/Applications/Game Installer Preview.app"
 ```
 
-Then on that Mac, grant Screen Recording and Accessibility only if needed for
-the selected capabilities. Connect it to the HTTPS Worker; pair from a Codex
-chat whose Auth0 token has `game-support:remote-assist`. Test a window list,
+If the selected Command Line Tools toolchain reports `no such module XCTest`,
+run the tests with the installed Xcode toolchain, for example:
+
+```sh
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path macos/GameDownloaderMac
+```
+
+Then connect it to the HTTPS Worker; pair from a Codex chat whose Auth0 token
+has `game-support:remote-assist`. Test a window list,
 single-window and display screenshot, harmless fixed diagnostic, a reviewed
-temporary-file shell command, and input in a disposable test app. Approve and
-reject individual actions; pause, resume, disconnect, close the session window,
-and verify that subsequent actions are blocked. Repeat with diagnostics-only
+temporary-file shell command, and input in a disposable test app. Verify that
+pairing-time capability grants allow actions without repeated prompts; pause,
+resume, disconnect, close the session window, and verify that subsequent
+actions are blocked. Test `remote_accessibility` against a disposable app after
+the Worker source is reviewed and deployed. Repeat with diagnostics-only
 pairing and confirm assistance tools are denied. A second real computer is
 required to verify end-to-end transport; local simulator tests do not prove
 that path.
 
-Platform items still to verify on Mac include ScreenCaptureKit availability and
-permission refresh behavior, window IDs, display coordinates/DPI and text input
+Platform items still to verify on Mac include window IDs, display coordinates/DPI and text input
 key mappings, process cancellation when a shell command launches children,
 strict Swift concurrency/compiler diagnostics, the signed/notarized release
 package and its privacy strings, and a real two-computer Worker/MCP session.

@@ -1,4 +1,6 @@
 import AppKit
+import CoreGraphics
+import ScreenCaptureKit
 import SwiftUI
 
 struct MacRemoteSupportWindow: View {
@@ -10,6 +12,7 @@ struct MacRemoteSupportWindow: View {
     @State private var allowDiagnostics = false
     @State private var allowShell = false
     @State private var allowInput = false
+    @State private var permissionPreflightRequest: MacSupportPreflightRequest?
     @State private var showPairingConsent = false
     @State private var showReportConsent = false
 
@@ -77,6 +80,18 @@ struct MacRemoteSupportWindow: View {
             )
             .frame(minWidth: 480, minHeight: 520)
         }
+        .sheet(item: $permissionPreflightRequest) { request in
+            MacPermissionPreflightSheet(
+                grants: request.grants,
+                requiredPermissions: request.missingPermissions,
+                continueToPairing: { grants in
+                    permissionPreflightRequest = nil
+                    controller.start(mode: selectedMode, target: selectedTarget, grants: grants)
+                },
+                cancel: { permissionPreflightRequest = nil }
+            )
+            .frame(minWidth: 520, minHeight: 570)
+        }
         .sheet(isPresented: $showReportConsent) {
             MacDiagnosticsConsentSheet(
                 target: selectedTarget.name,
@@ -88,10 +103,10 @@ struct MacRemoteSupportWindow: View {
         }
         .onChange(of: controller.pendingPairing != nil) { _, waiting in
             if waiting {
-                allowScreen = selectedGrants.screen
-                allowDiagnostics = selectedGrants.diagnostics
-                allowShell = selectedGrants.shell
-                allowInput = selectedGrants.input
+                allowScreen = controller.grants.screen
+                allowDiagnostics = controller.grants.diagnostics
+                allowShell = controller.grants.shell
+                allowInput = controller.grants.input
                 showPairingConsent = true
             }
         }
@@ -135,8 +150,8 @@ struct MacRemoteSupportWindow: View {
                         Toggle("Window list and screen capture", isOn: $allowScreen)
                         Toggle("Fixed read-only diagnostics", isOn: $allowDiagnostics)
                         Toggle("Run shell commands as my Mac user", isOn: $allowShell)
-                        Toggle("Mouse and keyboard control", isOn: $allowInput)
-                        Text("Each capability is separately granted at pairing. Commands run without administrator elevation. macOS Screen Recording and Accessibility permissions may also be required.")
+                        Toggle("App, mouse and keyboard control", isOn: $allowInput)
+                        Text("You approve selected capabilities once when pairing. Requests within those capabilities run without another prompt until you pause or disconnect. App control can operate accessible controls in the background; mouse and keyboard input remains available for games and canvas-based apps. App control requires Accessibility; global mouse and keyboard events may also need separate Device Control access.")
                             .font(.caption).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -146,12 +161,34 @@ struct MacRemoteSupportWindow: View {
                 .font(.caption).foregroundStyle(.secondary)
 
             Button {
-                controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
+                beginSession()
             } label: {
                 Label("Start session", systemImage: "point.3.connected.trianglepath.dotted")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
+        }
+    }
+
+    private func beginSession() {
+        Task {
+            let checkScreenCapture = selectedMode == .assistance && selectedGrants.screen
+            var permissions = await MacSupportSystemPermissions.current(checkScreenCapture: checkScreenCapture)
+            let missing = permissions.missing(for: selectedMode, grants: selectedGrants)
+            guard !missing.isEmpty else {
+                controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
+                return
+            }
+
+            // Ask macOS from the same app bundle that will use the permission.
+            for permission in missing { permission.requestFromCurrentApp() }
+            permissions = await MacSupportSystemPermissions.current(checkScreenCapture: checkScreenCapture)
+            let stillMissing = permissions.missing(for: selectedMode, grants: selectedGrants)
+            guard !stillMissing.isEmpty else {
+                controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
+                return
+            }
+            permissionPreflightRequest = MacSupportPreflightRequest(grants: selectedGrants, missingPermissions: stillMissing)
         }
     }
 
@@ -178,7 +215,7 @@ struct MacRemoteSupportWindow: View {
                                 permissionRow("Window list and screen capture", enabled: controller.grants.screen)
                                 permissionRow("Fixed read-only diagnostics", enabled: controller.grants.diagnostics)
                                 permissionRow("Shell commands as this Mac user", enabled: controller.grants.shell)
-                                permissionRow("Mouse and keyboard", enabled: controller.grants.input)
+                permissionRow("App, mouse and keyboard control", enabled: controller.grants.input)
                             }
                             if !controller.isPaused && controller.grants.input {
                                 Label("Interactive control is active", systemImage: "cursorarrow.motionlines")
@@ -212,28 +249,6 @@ struct MacRemoteSupportWindow: View {
                 }
             }
 
-            if let pending = controller.pendingAction, let task = pending["task"] as? [String: Any] {
-                GroupBox("Approve one remote action") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(actionSummary(task)).font(.headline)
-                        if let command = task["command"] as? String {
-                            Text(command).font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled).padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 6))
-                            Text("This exact command runs as your macOS user and can change files that account can access. It has no administrator elevation.")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                        HStack {
-                            Button("Decline action", role: .cancel) { controller.rejectPendingAction() }
-                            Spacer()
-                            Button("Approve this action") { controller.approvePendingAction() }
-                                .buttonStyle(.borderedProminent)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-
             HStack {
                 if controller.isConnected && controller.activeMode == .assistance {
                     if controller.isPaused {
@@ -258,15 +273,158 @@ struct MacRemoteSupportWindow: View {
             .font(.caption).foregroundStyle(enabled ? .primary : .secondary)
     }
 
-    private func actionSummary(_ task: [String: Any]) -> String {
-        switch task["type"] as? String {
-        case "windows": "List visible windows"
-        case "screenshot": "Capture a screenshot"
-        case "diagnostic": "Run fixed diagnostic: \(task["operation"] as? String ?? "unknown")"
-        case "command": "Run a shell command"
-        case "input": "Send mouse or keyboard input (\(task["action"] as? String ?? "unknown"))"
-        default: "Run requested remote action"
+}
+
+private struct MacSupportPreflightRequest: Identifiable {
+    let id = UUID()
+    let grants: MacSupportGrants
+    let missingPermissions: [MacSupportSystemPermission]
+}
+
+private struct MacPermissionPreflightSheet: View {
+    let grants: MacSupportGrants
+    let requiredPermissions: [MacSupportSystemPermission]
+    let continueToPairing: (MacSupportGrants) -> Void
+    let cancel: () -> Void
+    @State private var permissions = MacSupportSystemPermissions(screenCapture: false, accessibility: AXIsProcessTrusted())
+    @State private var codeIdentity = MacSupportCodeIdentity.current
+    @State private var screenCaptureCheck: String?
+    @State private var isCheckingScreenCapture = false
+
+    private var missing: [MacSupportSystemPermission] {
+        permissions.missing(for: .assistance, grants: grants)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Check macOS permissions", systemImage: "hand.raised.square.fill")
+                .font(.title2.bold())
+            Text("The capabilities you selected need separate macOS permission. Game Installer cannot enable these permissions for you. You can open the relevant setting, return here, and check again before pairing.")
+                .foregroundStyle(.secondary)
+            Text("Current app: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Game Installer") · \(Bundle.main.bundleIdentifier ?? "unknown bundle ID")")
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+            Text("Process ID: \(ProcessInfo.processInfo.processIdentifier)")
+                .font(.caption.monospaced()).foregroundStyle(.secondary)
+            Text("Signing identity: \(codeIdentity.signingIdentifier) · \(codeIdentity.summary)")
+                .font(.caption.monospaced()).textSelection(.enabled)
+            Text("Enable the entry for this running app. A hidden .previous preview entry belongs to an older build. If this app is missing from the list, use Add in System Settings and choose the app bundle below.")
+                .font(.caption).foregroundStyle(.secondary)
+            Text(Bundle.main.bundleURL.path)
+                .font(.caption.monospaced()).textSelection(.enabled)
+
+            GroupBox("Required macOS permissions") {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(requiredPermissions) { permission in
+                        permissionRow(permission, enabled: isEnabled(permission), description: description(permission))
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if requiredPermissions.contains(.screenCapture) {
+                Text("After enabling Screen Recording, macOS may require you to quit and reopen Game Installer before it takes effect.")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                GroupBox("Screen Recording diagnostic") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Checks the permission result, lists visible windows, and attempts one in-memory screenshot. The image is not saved or sent.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button {
+                            Task { await checkScreenCapture() }
+                        } label: {
+                            if isCheckingScreenCapture {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Check ScreenCaptureKit")
+                            }
+                        }
+                        .disabled(isCheckingScreenCapture)
+                        if let screenCaptureCheck {
+                            Text(screenCaptureCheck)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            Spacer(minLength: 0)
+            HStack {
+                Button("Cancel") { cancel() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Check again") { Task { await refreshPermissions() } }
+                Spacer()
+                Button(missing.isEmpty ? "Continue to pairing" : "Continue without missing access") {
+                    continueToPairing(missing.isEmpty ? grants : permissions.grantsAvailable(grants))
+                }
+                .buttonStyle(.borderedProminent)
+            }
         }
+        .padding(24)
+        .task { await refreshPermissions() }
+    }
+
+    private func permissionRow(_ permission: MacSupportSystemPermission, enabled: Bool, description: String) -> some View {
+        HStack(alignment: .top) {
+            Image(systemName: enabled ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundStyle(enabled ? .green : .orange)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(permission.title).fontWeight(.semibold)
+                Text(description).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if enabled {
+                Text("Enabled").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button("Open Settings") { NSWorkspace.shared.open(permission.settingsURL) }
+                    .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    private func isEnabled(_ permission: MacSupportSystemPermission) -> Bool {
+        switch permission {
+        case .screenCapture: permissions.screenCapture
+        case .accessibility: permissions.accessibility
+        }
+    }
+
+    private func description(_ permission: MacSupportSystemPermission) -> String {
+        switch permission {
+        case .screenCapture: "Needed to list windows and capture screenshots."
+        case .accessibility: "Needed to inspect and control accessible app controls in the background. Global mouse and keyboard events can need separate Device Control access."
+        }
+    }
+
+    @MainActor
+    private func checkScreenCapture() async {
+        isCheckingScreenCapture = true
+        defer { isCheckingScreenCapture = false }
+
+        let preflight = CGPreflightScreenCaptureAccess()
+        permissions = await MacSupportSystemPermissions.current(checkScreenCapture: true)
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first else {
+                screenCaptureCheck = "CGPreflightScreenCaptureAccess: \(preflight ? "allowed" : "denied") · ScreenCaptureKit listed \(content.windows.count) windows but no display to capture."
+                return
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let configuration = SCStreamConfiguration()
+            configuration.width = min(display.width, 640)
+            configuration.height = max(1, Int(Double(display.height) * Double(configuration.width) / Double(max(1, display.width))))
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            screenCaptureCheck = "CGPreflightScreenCaptureAccess: \(preflight ? "allowed" : "denied") · ScreenCaptureKit listed \(content.windows.count) windows, \(content.displays.count) displays, and captured a local \(image.width)×\(image.height) test frame."
+        } catch {
+            let detail = error as NSError
+            screenCaptureCheck = "CGPreflightScreenCaptureAccess: \(preflight ? "allowed" : "denied") · ScreenCaptureKit capture check failed (\(detail.domain) \(detail.code)): \(detail.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    private func refreshPermissions() async {
+        permissions = await MacSupportSystemPermissions.current(checkScreenCapture: requiredPermissions.contains(.screenCapture))
     }
 }
 
@@ -298,16 +456,16 @@ private struct MacPairingConsentSheet: View {
             Label("Review pairing request", systemImage: "person.crop.circle.badge.questionmark").font(.title2.bold())
             Text("\(supporter) is requesting \(mode == .assistance ? "remote assistance" : "diagnostics-only access") for \(target).")
             if mode == .assistance {
-                Text("Select exactly which capabilities to grant. They remain available until you pause or disconnect.")
+                Text("Select exactly which capabilities to grant. Requests within the selected capabilities run without additional prompts until you pause or disconnect.")
                     .font(.callout).foregroundStyle(.secondary)
                 Toggle("Window list and screen capture", isOn: $screen)
                 Toggle("Fixed read-only diagnostics", isOn: $diagnostics)
                 Toggle("Shell commands as my Mac user", isOn: $shell)
                 Toggle("Mouse and keyboard control", isOn: $input)
-                Text("Shell commands can read or change files your account can access. They do not receive administrator elevation. Never approve password or secure macOS prompts remotely.")
+                Text("Shell commands can read or change files your account can access and run automatically when requested during this session. They do not receive administrator elevation. Never approve password or secure macOS prompts remotely.")
                     .font(.caption).foregroundStyle(.orange)
                 if screen { Text("Screen Recording permission is required and can be revoked in System Settings at any time.").font(.caption).foregroundStyle(.secondary) }
-                if input { Text("Accessibility permission is required for mouse and keyboard input.").font(.caption).foregroundStyle(.secondary) }
+                if input { Text("Accessibility enables background app control. Global mouse and keyboard events can additionally require Device Control access.").font(.caption).foregroundStyle(.secondary) }
             } else {
                 Text("The supporter can request diagnostics reports. You will approve every report separately, with logs unchecked unless you opt in.")
                     .font(.callout).foregroundStyle(.secondary)

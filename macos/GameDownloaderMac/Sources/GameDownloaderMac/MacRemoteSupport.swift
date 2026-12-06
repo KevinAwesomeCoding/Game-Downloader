@@ -28,11 +28,128 @@ struct MacSupportGrants: Equatable {
     var shell = false
     var input = false
 
+    var allowsWindowListing: Bool { screen }
+
+    func allows(_ task: [String: Any]) -> Bool {
+        switch task["type"] as? String {
+        case "windows", "screenshot": return screen
+        case "diagnostic":
+            guard diagnostics, let operation = task["operation"] as? String else { return false }
+            return operation == "visible_windows" ? screen : ["system_summary", "running_processes"].contains(operation)
+        case "command": return shell
+        case "input", "accessibility": return input
+        default: return false
+        }
+    }
+
     var relayValue: [String: Bool] {
         ["screen": screen, "commands": diagnostics, "repair": shell, "control": input]
     }
 
     static let none = MacSupportGrants()
+}
+
+struct MacSupportCodeIdentity: Equatable {
+    let signingIdentifier: String
+    let teamIdentifier: String?
+    let codeDirectoryHash: String?
+
+    var summary: String {
+        let signer = teamIdentifier.map { "Team ID \($0)" } ?? "no Team ID (ad-hoc or local signature)"
+        let hash = codeDirectoryHash.map { "CDHash \($0)" } ?? "CDHash unavailable"
+        return "\(signer) · \(hash)"
+    }
+
+    static var current: Self {
+        let fallback = Self(signingIdentifier: Bundle.main.bundleIdentifier ?? "unknown",
+                            teamIdentifier: nil, codeDirectoryHash: nil)
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(Bundle.main.bundleURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
+              let staticCode else { return fallback }
+        var rawInformation: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &rawInformation) == errSecSuccess,
+              let information = rawInformation as? [String: Any] else { return fallback }
+
+        let signingIdentifier = information[kSecCodeInfoIdentifier as String] as? String
+            ?? fallback.signingIdentifier
+        let teamIdentifier = information[kSecCodeInfoTeamIdentifier as String] as? String
+        let hashData = information[kSecCodeInfoUnique as String] as? Data
+        let hash = hashData?.map { String(format: "%02x", $0) }.joined()
+        return Self(signingIdentifier: signingIdentifier, teamIdentifier: teamIdentifier,
+                    codeDirectoryHash: hash)
+    }
+}
+
+enum MacSupportSystemPermission: String, CaseIterable, Identifiable, Equatable {
+    case screenCapture
+    case accessibility
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .screenCapture: "Screen Recording"
+        case .accessibility: "Accessibility"
+        }
+    }
+
+    var settingsURL: URL {
+        let pane = self == .screenCapture ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!
+    }
+
+    func requestFromCurrentApp() {
+        switch self {
+        case .screenCapture:
+            _ = CGRequestScreenCaptureAccess()
+        case .accessibility:
+            // Ask for Accessibility trust directly. App-scoped AX actions do
+            // not need global event posting, so don't prompt for extra access.
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+    }
+}
+
+struct MacSupportSystemPermissions: Equatable {
+    var screenCapture: Bool
+    var accessibility: Bool
+
+    static func current(checkScreenCapture: Bool) async -> Self {
+        let screenCapture = checkScreenCapture ? await canCaptureScreenFrame() : false
+        return Self(screenCapture: screenCapture, accessibility: AXIsProcessTrusted())
+    }
+
+    static func canCaptureScreenFrame() async -> Bool {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first else { return false }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let configuration = SCStreamConfiguration()
+            configuration.width = min(display.width, 64)
+            configuration.height = max(1, Int(Double(display.height) * Double(configuration.width) / Double(max(1, display.width))))
+            // Validate the same API used for remote screenshots. This single frame stays in memory.
+            _ = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func missing(for mode: MacSupportMode, grants: MacSupportGrants) -> [MacSupportSystemPermission] {
+        guard mode == .assistance else { return [] }
+        var missing: [MacSupportSystemPermission] = []
+        if grants.screen && !screenCapture { missing.append(.screenCapture) }
+        if grants.input && !accessibility { missing.append(.accessibility) }
+        return missing
+    }
+
+    func grantsAvailable(_ grants: MacSupportGrants) -> MacSupportGrants {
+        var available = grants
+        if !screenCapture { available.screen = false }
+        if !accessibility { available.input = false }
+        return available
+    }
 }
 
 struct MacRelayClient {
@@ -116,7 +233,6 @@ final class MacRemoteSupportController: ObservableObject {
     @Published private(set) var lastAction: String?
     @Published var pendingPairing: [String: Any]?
     @Published var pendingDiagnostics: [String: Any]?
-    @Published var pendingAction: [String: Any]?
     @Published var includeLogsForPendingReport = false
 
     private var relay: MacRelayClient?
@@ -125,11 +241,11 @@ final class MacRemoteSupportController: ObservableObject {
     private var deviceToken: String?
     private var pairingDecisionID: String?
     private var handledReportID: String?
-    private var pendingActionID: String?
     private var handledAssistanceID: String?
     private var pollTask: Task<Void, Never>?
     private var stopRequested = false
     private let shellRunner = MacRemoteShellRunner()
+    private let relayPollIntervalNanoseconds: UInt64 = 2_000_000_000
 
     var isRunning: Bool { pollTask != nil }
     var activeMode: MacSupportMode { mode }
@@ -163,14 +279,9 @@ final class MacRemoteSupportController: ObservableObject {
         Task {
             var approved = mode == .assistance ? grants : .none
             var warnings: [String] = []
-            if approved.screen && !CGPreflightScreenCaptureAccess() {
-                _ = CGRequestScreenCaptureAccess()
-                approved.screen = false
-                warnings.append("Screen capture was not enabled. Allow Game Installer in System Settings → Privacy & Security → Screen Recording, then start a new session.")
-            }
-            if approved.input && !Self.requestAccessibilityPermission() {
+            if approved.input && !AXIsProcessTrusted() {
                 approved.input = false
-                warnings.append("Mouse and keyboard control was not enabled. Allow Game Installer in System Settings → Privacy & Security → Accessibility, then start a new session.")
+                warnings.append(Self.permissionWarning(.accessibility))
             }
             do {
                 let token = try Self.randomDeviceToken()
@@ -257,9 +368,8 @@ final class MacRemoteSupportController: ObservableObject {
         // Stop local control before doing any network work.
         isPaused = next
         if next {
-            pendingAction = nil
-            pendingActionID = nil
             Task { await shellRunner.cancel() }
+            MacRemoteAccessibility.clear()
         }
         status = next ? "Paused on this Mac" : "Remote assistance active"
         Task {
@@ -272,48 +382,11 @@ final class MacRemoteSupportController: ObservableObject {
         }
     }
 
-    func approvePendingAction() {
-        guard let requestID = pendingActionID, let event = pendingAction,
-              let task = event["task"] as? [String: Any], let relay, let deviceToken,
-              !isPaused, !stopRequested else { return }
-        pendingAction = nil
-        pendingActionID = nil
-        Task {
-            do {
-                _ = try await relay.postRetry("/v1/device/assistance-decision", ["device_token": deviceToken, "request_id": requestID, "allow": true])
-                guard !stopRequested, !isPaused else { return }
-                let result = try await MacRemoteOperations.perform(task, grants: grants, target: target, shellRunner: shellRunner)
-                guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
-                _ = try await relay.postRetry("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": result])
-                lastAction = Self.actionLabel(task)
-                status = "Action approved and completed · \(lastAction ?? "remote action")"
-            } catch {
-                guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
-                let result: [String: Any] = ["error": String(error.localizedDescription.prefix(300))]
-                _ = try? await relay.post("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": result])
-                status = "Approved action failed: \(error.localizedDescription)"
-            }
-        }
-    }
-
-    func rejectPendingAction() {
-        guard let requestID = pendingActionID, let relay, let deviceToken else {
-            pendingAction = nil
-            pendingActionID = nil
-            return
-        }
-        pendingAction = nil
-        pendingActionID = nil
-        Task {
-            _ = try? await relay.post("/v1/device/assistance-decision", ["device_token": deviceToken, "request_id": requestID, "allow": false])
-            status = "Remote action declined"
-        }
-    }
-
     func disconnect() {
         guard pollTask != nil || isConnected || pairingCodeValue != nil else { return }
         stopRequested = true
         isPaused = true
+        MacRemoteAccessibility.clear()
         Task { await shellRunner.cancel() }
         let activeRelay = relay
         let token = deviceToken
@@ -334,7 +407,7 @@ final class MacRemoteSupportController: ObservableObject {
         do {
             let response = try await relay.post("/v1/device/pairing", [
                 "game_id": target.id, "game_name": target.name,
-                "session_mode": mode.rawValue,
+                "session_mode": mode.rawValue, "platform": "macOS",
             ])
             guard let code = response["pairing_code"] as? String else { throw MacRemoteSupportError.malformed("Relay did not return a pairing code") }
             pairingCodeValue = code
@@ -372,7 +445,9 @@ final class MacRemoteSupportController: ObservableObject {
                     backoff = min(backoff * 2, 15_000_000_000)
                     continue
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                // The relay limits device polling to 40 requests per minute.
+                // A two-second interval leaves room for reconnects and actions.
+                try? await Task.sleep(nanoseconds: relayPollIntervalNanoseconds)
             }
         } catch is CancellationError {
             return
@@ -410,9 +485,29 @@ final class MacRemoteSupportController: ObservableObject {
         }
         guard handledAssistanceID != requestID else { return }
         handledAssistanceID = requestID
-        pendingActionID = requestID
-        pendingAction = ["request_id": requestID, "task": task]
-        status = "Review the requested action and approve it on this Mac before it runs."
+        guard grants.allows(task), let deviceToken else {
+            _ = try? await relay.post("/v1/device/assistance-decision", ["device_token": deviceToken ?? "", "request_id": requestID, "allow": false])
+            status = "Request declined because its capability was not granted at pairing"
+            return
+        }
+        guard !stopRequested, !isPaused else {
+            _ = try? await relay.post("/v1/device/assistance-decision", ["device_token": deviceToken, "request_id": requestID, "allow": false])
+            return
+        }
+        do {
+            _ = try await relay.postRetry("/v1/device/assistance-decision", ["device_token": deviceToken, "request_id": requestID, "allow": true])
+            guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
+            let result = try await MacRemoteOperations.perform(task, grants: grants, target: target, shellRunner: shellRunner)
+            guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
+            _ = try await relay.postRetry("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": result])
+            lastAction = Self.actionLabel(task)
+            status = "Completed \(lastAction ?? "remote action") for \(supporterName ?? "your supporter")"
+        } catch {
+            guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
+            let result: [String: Any] = ["error": String(error.localizedDescription.prefix(300))]
+            _ = try? await relay.post("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": result])
+            status = "Remote action failed: \(error.localizedDescription)"
+        }
     }
 
     private func finishLocally() async {
@@ -422,14 +517,13 @@ final class MacRemoteSupportController: ObservableObject {
         supporterName = nil
         pendingPairing = nil
         pendingDiagnostics = nil
-        pendingAction = nil
-        pendingActionID = nil
         handledAssistanceID = nil
         grants = .none
         isConnected = false
         isPaused = true
         pollTask = nil
         await shellRunner.cancel()
+        MacRemoteAccessibility.clear()
     }
 
     private static func actionLabel(_ task: [String: Any]) -> String {
@@ -439,6 +533,7 @@ final class MacRemoteSupportController: ObservableObject {
         case "diagnostic": "read-only diagnostic"
         case "command": "shell command"
         case "input": "mouse/keyboard input"
+        case "accessibility": "app control"
         default: "remote action"
         }
     }
@@ -454,11 +549,10 @@ final class MacRemoteSupportController: ObservableObject {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private static func requestAccessibilityPermission() -> Bool {
-        if AXIsProcessTrusted() { return true }
-        let promptKey = kAXTrustedCheckOptionPrompt.takeRetainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-        return AXIsProcessTrusted()
+    nonisolated static func permissionWarning(_ permission: MacSupportSystemPermission) -> String {
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Game Installer"
+        let location = "System Settings → Privacy & Security → \(permission == .screenCapture ? "Screen & System Audio Recording" : "Accessibility")"
+        return "\(permission.title) access is not available to the running \(appName) build. In \(location), enable the current \(appName) entry (not a .previous backup), then quit and reopen this app before starting a new session."
     }
 }
 
@@ -532,20 +626,23 @@ enum MacSupportReportBuilder {
 }
 
 private enum MacRemoteOperations {
+    @MainActor
     static func perform(_ task: [String: Any], grants: MacSupportGrants, target: MacSupportTarget, shellRunner: MacRemoteShellRunner) async throws -> [String: Any] {
         guard let type = task["type"] as? String else { throw MacRemoteSupportError.malformed("Remote action is missing its type") }
         switch type {
         case "windows":
-            guard grants.screen else { throw MacRemoteSupportError.permission("The owner did not enable screen sharing.") }
+            guard grants.allowsWindowListing else { throw MacRemoteSupportError.permission("The owner did not enable window listing and screen capture.") }
             return ["windows": try await visibleWindows()]
         case "screenshot":
-            guard grants.screen else { throw MacRemoteSupportError.permission("The owner did not enable screen sharing.") }
+            guard grants.allowsWindowListing else { throw MacRemoteSupportError.permission("The owner did not enable window listing and screen capture.") }
             return try await screenshot(windowID: task["window_id"] as? String ?? "")
         case "diagnostic":
             guard grants.diagnostics, let operation = task["operation"] as? String else { throw MacRemoteSupportError.permission("The owner did not enable fixed diagnostics.") }
             switch operation {
             case "system_summary": return systemSummary()
-            case "visible_windows": return ["windows": try await visibleWindows()]
+            case "visible_windows":
+                guard grants.allowsWindowListing else { throw MacRemoteSupportError.permission("The owner did not enable window listing and screen capture.") }
+                return ["windows": try await visibleWindows()]
             case "running_processes": return ["processes": runningProcesses()]
             default: throw MacRemoteSupportError.malformed("Unsupported fixed diagnostic")
             }
@@ -556,19 +653,23 @@ private enum MacRemoteOperations {
             guard grants.input else { throw MacRemoteSupportError.permission("The owner did not enable mouse and keyboard control.") }
             try sendInput(task)
             return ["status": "sent"]
+        case "accessibility":
+            guard grants.input else { throw MacRemoteSupportError.permission("The owner did not enable app control at pairing.") }
+            return try MacRemoteAccessibility.perform(task)
         default: throw MacRemoteSupportError.malformed("Unsupported remote action")
         }
     }
 
-    private static func screenPermission() throws {
-        guard CGPreflightScreenCaptureAccess() else {
-            _ = CGRequestScreenCaptureAccess()
-            throw MacRemoteSupportError.permission("Screen Recording permission is required. Allow Game Installer in System Settings → Privacy & Security → Screen Recording, then restart the app and reconnect.")
+    private static func screenPermission() async throws {
+        // CGPreflightScreenCaptureAccess can disagree with ScreenCaptureKit on recent macOS
+        // versions. Gate screen actions on the capture API that the feature actually uses.
+        guard await MacSupportSystemPermissions.canCaptureScreenFrame() else {
+            throw MacRemoteSupportError.permission(MacRemoteSupportController.permissionWarning(.screenCapture))
         }
     }
 
     private static func visibleWindows() async throws -> [[String: Any]] {
-        try screenPermission()
+        try await screenPermission()
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         return content.windows.compactMap { window in
             guard let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
@@ -578,7 +679,7 @@ private enum MacRemoteOperations {
     }
 
     private static func screenshot(windowID: String) async throws -> [String: Any] {
-        try screenPermission()
+        try await screenPermission()
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let filter: SCContentFilter
         let width: Int
@@ -631,10 +732,9 @@ private enum MacRemoteOperations {
     }
 
     private static func sendInput(_ task: [String: Any]) throws {
-        guard AXIsProcessTrusted() else {
-            let promptKey = kAXTrustedCheckOptionPrompt.takeRetainedValue() as String
-            _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-            throw MacRemoteSupportError.permission("Accessibility permission is required. Allow Game Installer in System Settings → Privacy & Security → Accessibility, then restart and reconnect.")
+        guard CGPreflightPostEventAccess() else {
+            let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Game Installer"
+            throw MacRemoteSupportError.permission("Global mouse and keyboard event posting is not enabled for \(appName). Open System Settings → Privacy & Security → Device Control and Data Access, enable the current app entry, and try again. App-scoped Accessibility actions require the separate Accessibility permission.")
         }
         guard let action = task["action"] as? String else { throw MacRemoteSupportError.malformed("Input action is missing") }
         switch action {

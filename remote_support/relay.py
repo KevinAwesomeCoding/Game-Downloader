@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -33,6 +34,7 @@ TOOL_DEFINITIONS = [
     {"name": "run_remote_diagnostic", "description": "Run one fixed diagnostic operation while the owner's remote-assistance session is active and not paused.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "operation": {"type": "string", "enum": ["system_summary", "visible_windows", "running_processes"]}}, "required": ["device_id", "operation"]}},
     {"name": "run_remote_command", "description": "Run one PowerShell command while the owner's remote-assistance session is active and not paused. It uses Game Installer's current Windows permissions (which may be administrator) and does not bypass UAC or the secure desktop.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "command": {"type": "string", "minLength": 1, "maxLength": 4000}}, "required": ["device_id", "command"]}},
     {"name": "send_remote_input", "description": "Send one bounded mouse or keyboard action while the owner's remote-assistance session is active and not paused.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "action": {"type": "string", "enum": ["click", "move", "scroll", "key", "text"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "delta": {"type": "integer"}, "key": {"type": "string"}, "text": {"type": "string"}}, "required": ["device_id", "action"]}},
+    {"name": "remote_accessibility", "description": "Inspect an app's native Accessibility controls and press or set a non-secure control without moving the pointer. Some target apps may bring themselves forward. Requires the owner's interactive-control grant and macOS Accessibility permission.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "action": {"type": "string", "enum": ["list_apps", "observe", "press", "set_value"]}, "bundle_id": {"type": "string"}, "process_id": {"type": "integer"}, "snapshot_id": {"type": "string"}, "element_id": {"type": "string"}, "value": {"type": "string", "maxLength": 1000}}, "required": ["device_id", "action"]}},
     {"name": "get_remote_assistance_result", "description": "Retrieve a one-time assistance result.", "inputSchema": {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}},
     {"name": "pause_remote_control", "description": "Pause all remote actions for an assistance session. The device owner can also pause locally.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
     {"name": "end_remote_assistance", "description": "End an assistance session.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
@@ -90,6 +92,7 @@ class RelayState:
         game_id = str(payload.get("game_id", ""))[:120]
         game_name = str(payload.get("game_name", ""))[:160]
         session_mode = "assistance" if payload.get("session_mode") == "assistance" else "diagnostics"
+        platform = payload.get("platform") if payload.get("platform") in ("macOS", "Windows") else "unknown"
         if not game_id or not game_name:
             raise ValueError("Select a game before starting support")
         with self.lock:
@@ -100,7 +103,7 @@ class RelayState:
                 "device_id": device_id, "game_id": game_id, "game_name": game_name,
                 "status": "pairing", "pairing_code": code, "pairing_request_id": None,
                 "token_hash": None, "created_at": self.clock(),
-                "last_seen": self.clock(), "pending_request": None, "session_mode": session_mode,
+                "last_seen": self.clock(), "pending_request": None, "session_mode": session_mode, "platform": platform,
                 "grants": {"screen": False, "commands": False, "repair": False, "control": False}, "control_paused": True,
             }
             self.pairing_codes[code] = {"device_id": device_id, "created_at": self.clock()}
@@ -284,6 +287,16 @@ class RelayState:
             if task.get("type") == "diagnostic" and (not grants.get("commands") or task.get("operation") not in ("system_summary", "visible_windows", "running_processes")): raise ValueError("Diagnostic operation is not enabled")
             if task.get("type") == "command" and (not grants.get("repair") or not isinstance(task.get("command"), str) or not task["command"].strip() or len(task["command"]) > 4000 or "\x00" in task["command"]): raise ValueError("Remote commands are not enabled or the command is invalid")
             if task.get("type") == "input" and not grants.get("control"): raise ValueError("Remote control is disabled")
+            if task.get("type") == "accessibility":
+                if not grants.get("control"): raise ValueError("Remote control is disabled")
+                if device.get("platform") != "macOS": raise ValueError("App-scoped Accessibility control is available only for macOS sessions")
+                action = task.get("action")
+                if action not in ("list_apps", "observe", "press", "set_value"): raise ValueError("Accessibility action is not supported")
+                bundle_id = task.get("bundle_id")
+                if action != "list_apps" and (not isinstance(bundle_id, str) or len(bundle_id) > 255 or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+", bundle_id)): raise ValueError("App bundle ID is invalid")
+                if task.get("process_id") is not None and (not isinstance(task["process_id"], int) or task["process_id"] < 1 or task["process_id"] > 2147483647): raise ValueError("App process ID is invalid")
+                if action in ("press", "set_value") and (not isinstance(task.get("snapshot_id"), str) or len(task["snapshot_id"]) > 64 or not isinstance(task.get("element_id"), str) or not re.fullmatch(r"w\d+(?:\.\d+)*", task["element_id"])): raise ValueError("Accessibility element reference is invalid")
+                if action == "set_value" and (not isinstance(task.get("value"), str) or len(task["value"]) > 1000 or "\x00" in task["value"]): raise ValueError("Accessibility value is invalid")
             if device.get("pending_request"): raise ValueError("Another assistance action is pending")
             request_id = secrets.token_urlsafe(16)
             self.assistance[request_id] = {"request_id": request_id, "device_id": device_id, "task": task, "status": "pending", "created_at": self.clock(), "result": None}
@@ -302,7 +315,7 @@ class RelayState:
                 request["status"] = "rejected"; device["pending_request"] = None
                 return {"status": "rejected"}
             if device.get("control_paused"): raise ValueError("Remote access is paused on the device")
-            if request["task"].get("type") == "input" and not device.get("grants", {}).get("control"): raise ValueError("Interactive control is not active")
+            if request["task"].get("type") in ("input", "accessibility") and not device.get("grants", {}).get("control"): raise ValueError("Interactive control is not active")
             if request["task"].get("type") == "command" and not device.get("grants", {}).get("repair"): raise ValueError("Remote commands are not enabled")
             request["status"] = "approved"
             return {"status": "approved", "task": request["task"]}
@@ -344,7 +357,7 @@ class RelayState:
     def supporter_list_devices(self):
         with self.lock:
             self._cleanup()
-            return [{"device_id": d["device_id"], "game_id": d["game_id"], "game_name": d["game_name"], "status": d["status"], "supporter_name": d.get("supporter_name"), "session_mode": d.get("session_mode", "diagnostics"), "grants": d.get("grants", {}), "control_paused": d.get("control_paused", True)}
+            return [{"device_id": d["device_id"], "game_id": d["game_id"], "game_name": d["game_name"], "status": d["status"], "supporter_name": d.get("supporter_name"), "session_mode": d.get("session_mode", "diagnostics"), "platform": d.get("platform", "unknown"), "grants": d.get("grants", {}), "control_paused": d.get("control_paused", True)}
                     for d in self.devices.values() if d["status"] == "active"]
 
     def supporter_get_report(self, request_id):
@@ -403,6 +416,7 @@ class RelayState:
         if name == "run_remote_diagnostic": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "diagnostic", "operation": arguments.get("operation")})
         if name == "run_remote_command": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "command", "command": arguments.get("command")})
         if name == "send_remote_input": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "input", **arguments})
+        if name == "remote_accessibility": return self.request_assistance(str(arguments.get("device_id", "")), {"type": "accessibility", **arguments})
         if name == "get_remote_assistance_result": return self.supporter_get_assistance(str(arguments.get("request_id", "")))
         if name == "pause_remote_control":
             with self.lock:

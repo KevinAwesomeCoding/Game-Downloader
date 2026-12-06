@@ -6,8 +6,59 @@ readonly PROJECT="$ROOT/macos/GameDownloaderMac"
 readonly RESOURCES="$PROJECT/Sources/GameDownloaderMac/Resources"
 readonly PRODUCT="GameDownloaderMac"
 readonly APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-Game Installer Preview}"
-readonly APP_BUNDLE_IDENTIFIER="${APP_BUNDLE_IDENTIFIER:-com.kevinawesomecoding.GameInstallerPreview}"
+# Give the remote-support preview a distinct bundle identifier. Dozens of
+# preserved ad-hoc preview backups use the former identifier, so the matching
+# display name alone cannot identify the current build in macOS privacy settings.
+# Ad-hoc signing still binds TCC to this build's CDHash; rebuilds need a new grant.
+readonly APP_BUNDLE_IDENTIFIER="${APP_BUNDLE_IDENTIFIER:-com.kevinawesomecoding.GameInstallerPreview.RemoteAssistance}"
+if [[ -n "${APP_SIGNING_IDENTITY:-}" ]]; then
+  signing_identity="$APP_SIGNING_IDENTITY"
+else
+  available_identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  signing_identity="$(printf '%s\n' "$available_identities" | sed -nE '/Apple Development:/ { s/^[[:space:]]*[0-9]+\) ([[:xdigit:]]{40}).*/\1/p; q; }')"
+  if [[ -z "$signing_identity" ]]; then
+    signing_identity="$(printf '%s\n' "$available_identities" | sed -nE '/Developer ID Application:/ { s/^[[:space:]]*[0-9]+\) ([[:xdigit:]]{40}).*/\1/p; q; }')"
+  fi
+  if [[ -z "$signing_identity" ]]; then
+    signing_identity="-"
+  else
+    printf '%s\n' 'Automatically selected a stable Apple code-signing identity from the login keychain.'
+  fi
+fi
+readonly APP_SIGNING_IDENTITY="$signing_identity"
 readonly DESTINATION="${APP_DESTINATION:-$HOME/Applications/$APP_DISPLAY_NAME.app}"
+
+# Moving a running app bundle out of the way changes the path macOS associates
+# with TCC prompts. Previous ad-hoc builds also share the bundle ID but have a
+# different CDHash, so keeping them as .app bundles in Applications can make
+# System Settings offer a grant for the wrong build. Preserve backups outside
+# Applications without an .app suffix. Refuse before doing any build work if a
+# current or preserved preview is still running.
+app_executable="$DESTINATION/Contents/MacOS/$PRODUCT"
+previous_preview_prefix="$HOME/Applications/.previous-game-installer-preview-"
+previous_preview_suffix=".app/Contents/MacOS/$PRODUCT"
+backup_preview_prefix="$HOME/Library/Application Support/Game Installer Preview/Previous Builds/Game Installer Preview-"
+backup_preview_suffix=".app-backup/Contents/MacOS/$PRODUCT"
+running_pids=""
+while IFS= read -r process_line; do
+  read -r process_pid process_command <<< "$process_line"
+  case "$process_command" in
+    "$app_executable"|"$app_executable "*|"$previous_preview_prefix"*"$previous_preview_suffix"|"$previous_preview_prefix"*"$previous_preview_suffix "*|"$backup_preview_prefix"*"$backup_preview_suffix"|"$backup_preview_prefix"*"$backup_preview_suffix "*)
+      running_pids+=" ${process_pid}"
+      ;;
+  esac
+done < <(ps -axo pid=,command=)
+if [[ -n "$running_pids" ]]; then
+  printf 'Cannot rebuild while a Game Installer Preview process is running (PID%s). Quit every preview window first so macOS permissions stay attached to the installed app path.\n' \
+    "$running_pids" >&2
+  exit 1
+fi
+
+printf 'Preview bundle identifier: %s\n' "$APP_BUNDLE_IDENTIFIER"
+printf 'Preview code signing identity: %s\n' "$APP_SIGNING_IDENTITY"
+if [[ "$APP_SIGNING_IDENTITY" == "-" ]]; then
+  printf '%s\n' 'Warning: ad-hoc signing binds the designated requirement to this exact build. macOS privacy grants may not carry over after rebuilding; grant the current app entry, not a preserved .previous build.' >&2
+fi
 
 mkdir -p "$RESOURCES"
 if [[ ! -x "$RESOURCES/HighballHelper/highball" ]] ||
@@ -104,7 +155,9 @@ curl -fL --retry 2 -o "$sevenzip_build/7zip-mac.tar.xz" \
   "https://downloads.sourceforge.net/project/sevenzip/7-Zip/${SEVENZIP_VERSION}/7z${SEVENZIP_VERSION//./}-mac.tar.xz"
 printf '%s  %s\n' "$SEVENZIP_SHA256" "$sevenzip_build/7zip-mac.tar.xz" | shasum -a 256 -c -
 tar -xJf "$sevenzip_build/7zip-mac.tar.xz" -C "$sevenzip_build" 7zz License.txt
-lipo "$sevenzip_build/7zz" -verify_arch arm64 x86_64
+for arch in arm64 x86_64; do
+  lipo "$sevenzip_build/7zz" -verify_arch "$arch"
+done
 install -m 755 "$sevenzip_build/7zz" "$RESOURCES/Backend/Tools/7zz"
 install -m 644 "$sevenzip_build/License.txt" "$RESOURCES/Backend/Tools/7zip-license.txt"
 rm -rf "$sevenzip_build"
@@ -117,8 +170,11 @@ if [[ ! -x "$binary" || ! -d "$resource_bundle" ]]; then
   echo "The Swift build did not produce the app executable and resource bundle." >&2
   exit 2
 fi
+# SwiftPM emits a standalone resource bundle whose contents live directly in
+# Resources/ (the app bundle's Contents/Resources wrapper is added below).
+resource_root="$resource_bundle/Resources"
 
-helper_resource="$resource_bundle/Resources/HighballHelper"
+helper_resource="$resource_root/HighballHelper"
 if [[ -d "$helper_resource" ]]; then
   helper_binary="$helper_resource/highball"
   if [[ ! -x "$helper_binary" ]]; then
@@ -127,9 +183,15 @@ if [[ -d "$helper_resource" ]]; then
   fi
   "$helper_binary" steam launch --help >/dev/null
   "$helper_binary" steam game --help >/dev/null
-  codesign --force --sign - "$helper_binary"
+  # This bundled helper isn't the TCC-facing app identity. Keep its valid
+  # upstream/ad-hoc signature; use an ad-hoc signature only if it is unsigned
+  # or invalid. The outer Game Installer bundle is signed with the selected
+  # Apple Development identity below.
+  if ! codesign --verify --strict "$helper_binary" >/dev/null 2>&1; then
+    codesign --force --sign - "$helper_binary"
+  fi
   codesign --verify --strict "$helper_binary"
-  python3 - "$helper_binary" "$helper_resource/build-manifest.json" <<'PY'
+  python3 - "$helper_binary" "$helper_resource/build-manifest.json" "$APP_SIGNING_IDENTITY" <<'PY'
 import hashlib
 import json
 import sys
@@ -144,39 +206,64 @@ manifest = {
     "source_patch_sha256": hashlib.sha256((binary.parent / "highball-steam-0.10.26.patch").read_bytes()).hexdigest(),
     "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
     "build": "SwiftPM release build from pinned upstream source plus highball-steam-0.10.26.patch",
-    "signature": "ad-hoc; no Developer ID",
+    "signature": "ad-hoc; no Developer ID" if sys.argv[3] == "-" else f"codesign identity: {sys.argv[3]}",
 }
 Path(sys.argv[2]).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 fi
 
-unrar_resource="$resource_bundle/Resources/Backend/Tools/unrar"
+unrar_resource="$resource_root/Backend/Tools/unrar"
 if [[ ! -x "$unrar_resource" ]]; then
   echo "The bundled UnRAR extraction helper is missing." >&2
   exit 2
 fi
-codesign --force --sign - "$unrar_resource"
+if ! codesign --verify --strict "$unrar_resource" >/dev/null 2>&1; then
+  codesign --force --sign - "$unrar_resource"
+fi
 codesign --verify --strict "$unrar_resource"
-sevenzip_resource="$resource_bundle/Resources/Backend/Tools/7zz"
+sevenzip_resource="$resource_root/Backend/Tools/7zz"
 if [[ ! -x "$sevenzip_resource" ]]; then
   echo "The bundled 7-Zip extraction helper is missing." >&2
   exit 2
 fi
-codesign --force --sign - "$sevenzip_resource"
+if ! codesign --verify --strict "$sevenzip_resource" >/dev/null 2>&1; then
+  codesign --force --sign - "$sevenzip_resource"
+fi
 codesign --verify --strict "$sevenzip_resource"
 
 # Sign nested helper binaries before the outer app; Chromium's headless shell
 # and the frozen Python helper each include their own native libraries.
-python3 - "$resource_bundle/Resources/Backend/HostResolver" <<'PY'
+python3 - "$resource_root/Backend/HostResolver" "$APP_SIGNING_IDENTITY" "$RESOURCES/Backend/HostResolver" <<'PY'
 from pathlib import Path
-import subprocess, sys
+import shutil, subprocess, sys
 root = Path(sys.argv[1])
+source_root = Path(sys.argv[3])
 for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
     if path.is_file() and not path.is_symlink():
         with path.open("rb") as stream:
             magic = stream.read(4)
         if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
-            subprocess.run(["codesign", "--force", "--sign", "-", str(path)], check=True)
+            if subprocess.run(["codesign", "--verify", "--strict", str(path)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                continue
+            source = source_root / path.relative_to(root)
+            if source.is_file() and not source.is_symlink():
+                shutil.copy2(source, path)
+                if subprocess.run(["codesign", "--verify", "--strict", str(path)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    continue
+            # The containing app is signed with the developer identity below.
+            # Nested support binaries only need a valid signature for deep
+            # bundle verification, so don't consume private-key approvals.
+            command = ["codesign", "--force", "--sign", "-", str(path)]
+            result = subprocess.run(command, check=False, capture_output=True, text=True)
+            if result.returncode:
+                # Some linker-signed Mach-O dylibs use a minimal signature that
+                # codesign cannot replace in place. Remove only that signature,
+                # then apply the preview identity like the other nested binaries.
+                subprocess.run(["codesign", "--remove-signature", str(path)], check=False,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(command, check=True)
 PY
 
 mkdir -p "$HOME/Applications" "$(dirname "$DESTINATION")"
@@ -203,7 +290,7 @@ import os
 info={
     "CFBundleName":os.environ.get("APP_DISPLAY_NAME", "Game Installer Preview"),
     "CFBundleDisplayName":os.environ.get("APP_DISPLAY_NAME", "Game Installer Preview"),
-    "CFBundleIdentifier":os.environ.get("APP_BUNDLE_IDENTIFIER", "com.kevinawesomecoding.GameInstallerPreview"),
+    "CFBundleIdentifier":os.environ.get("APP_BUNDLE_IDENTIFIER", "com.kevinawesomecoding.GameInstallerPreview.RemoteAssistance"),
     "CFBundleExecutable":"GameDownloaderMac",
     "CFBundleIconFile":"GameInstaller.icns",
     "CFBundlePackageType":"APPL",
@@ -216,12 +303,15 @@ info={
 with open(sys.argv[1],"wb") as f: plistlib.dump(info,f)
 PY
 
-codesign --force --sign - "$stage"
+codesign --force --sign "$APP_SIGNING_IDENTITY" "$stage"
 codesign --verify --deep --strict "$stage"
+codesign --display --requirements - "$stage" 2>&1
 
 backup=""
 if [[ -e "$DESTINATION" ]]; then
-  backup="$HOME/Applications/.previous-game-installer-preview-$(date -u +%Y%m%dT%H%M%SZ).app"
+  backup_dir="$HOME/Library/Application Support/Game Installer Preview/Previous Builds"
+  mkdir -p "$backup_dir"
+  backup="$backup_dir/Game Installer Preview-$(date -u +%Y%m%dT%H%M%SZ).app-backup"
   mv "$DESTINATION" "$backup"
   printf 'Previous preview preserved at %s\n' "$backup"
 fi

@@ -3,17 +3,20 @@
 ## Current implementation status (2026-12-05)
 
 Windows remote assistance and the Cloudflare relay are deployed from an earlier
-release. The macOS device workflow described below is new local source in this
-branch only. It has not been built or tested on a Mac and has not been released.
-No services were deployed during this work.
+release. The macOS device workflow is local source in this branch. The current
+Swift source builds and its 13 package tests pass on this Mac; the latest
+Accessibility path has not been exercised against a running app or through two
+computers. Its new MCP tool is not in the hosted Worker until separately
+reviewed and deployed. No services were deployed during this work.
 
 - Pairing uses a cryptographically random one-time code. Codes are short-lived
   (five minutes), single-use, and rate-limited by the hosted Worker. The code is
   invalidated when pairing ends.
 - The owner starts the session and chooses requested capabilities while
-  confirming the authenticated supporter. The device owner also approves each
-  queued assistance action locally before it runs. Shell requests display the
-  exact command for review.
+  confirming the authenticated supporter. Windows asks for local approval for
+  each queued action. On macOS, requests within capabilities explicitly granted
+  at pairing run without further prompts until the owner pauses or disconnects.
+  In both clients, requests outside granted capabilities are rejected.
 - The session window stays visible with the supporter identity, enabled
   capabilities, live status, and immediate **Pause access** / **Disconnect**
   controls. Pause blocks every remote action locally and synchronizes the
@@ -23,8 +26,9 @@ No services were deployed during this work.
   Installer's current Windows token. There is no unauthenticated shell, and no
   bypass of Windows sign-in, UAC, or the secure desktop.
 - The diagnostics-only flow is unchanged: each diagnostics report still needs
-  local approval and logs remain a separate opt-in. The new macOS flow follows
-  the same consent model but still needs a Mac build and live verification.
+  local approval and logs remain a separate opt-in. The macOS app has been
+  built and locally tested, but has not been verified through the hosted relay
+  between two computers.
 
 ## Two separate session types
 
@@ -103,9 +107,10 @@ typed actions, short-lived results, and failed-pairing rate counters. The local
 Python relay mirrors the assistance protocol for two-client development tests
 and is loopback-only. `remote_support/windows_assistance.py` contains the
 Windows screen/window, read-only query, PowerShell, and input adapters. The
-Windows assistance UI is integrated. The native macOS app now has local source
-for diagnostics and remote assistance, including per-action approval, but its
-UI and native APIs have not been compiled or verified on macOS.
+Windows assistance UI is integrated. The native macOS app supports pairing-time
+capability grants and automatic action execution within those grants. Diagnostics
+reports still use per-report approval. The hosted macOS path still needs a real
+two-computer test.
 
 PowerShell commands run through the published WinReach MCP server as a private
 local stdio child process. The remote Codex MCP connection still terminates at
@@ -153,8 +158,10 @@ The local Python relay and the Worker test harness now verify:
 - wrong, expired, and already-used pairing claims;
 - the hosted Worker's existing pairing/poll rate limits;
 - single-use pairing and concurrent independent sessions;
-- explicit pairing grants and per-action owner approval;
-- window listing, screenshot, fixed diagnostics, command, and input task paths;
+- explicit pairing grants (Windows also asks for each queued action; macOS runs
+  actions covered by the pairing grant without a second prompt);
+- window listing, screenshot, fixed diagnostics, command, input, and the new
+  macOS-only Accessibility task path;
 - Pause blocking every capability, not only input;
 - disconnect and credential revocation;
 - preserved diagnostics-only approval flow and OAuth scope separation;
@@ -313,8 +320,8 @@ temporary window, and Pause blocking. No two-computer test has been performed.
 The two-client local relay integration test includes an actual local Windows
 system-summary operation and, when PowerShell is available, an actual harmless
 `Write-Output` command after device consent. Worker tests simulate separate
-device and supporter clients, capability selection, per-action owner approval,
-pause blocking, disconnect/revocation, diagnostics-only per-report approval,
-rate limiting, and validation. For visual/input API work, use only an
+device and supporter clients, capability selection, per-action owner approval
+in the relay flow, pause blocking, disconnect/revocation, diagnostics-only
+per-report approval, rate limiting, and validation. For visual/input API work, use only an
 isolated temporary window and restore the previous foreground window. Do not
 run control tests against the user's ordinary apps.

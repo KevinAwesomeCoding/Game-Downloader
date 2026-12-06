@@ -9,6 +9,47 @@ final class MacRemoteSupportTests: XCTestCase {
         ])
     }
 
+    func testFixedDiagnosticsDoNotGrantWindowListingWithoutScreenPermission() {
+        let diagnosticsOnly = MacSupportGrants(screen: false, diagnostics: true, shell: false, input: false)
+        let screenAndDiagnostics = MacSupportGrants(screen: true, diagnostics: true, shell: false, input: false)
+
+        XCTAssertFalse(diagnosticsOnly.allowsWindowListing)
+        XCTAssertTrue(screenAndDiagnostics.allowsWindowListing)
+    }
+
+    func testAssistanceRequestsAreAllowedOnlyWithinPairingGrants() {
+        let grants = MacSupportGrants(screen: true, diagnostics: true, shell: false, input: true)
+
+        XCTAssertTrue(grants.allows(["type": "windows"]))
+        XCTAssertTrue(grants.allows(["type": "screenshot"]))
+        XCTAssertTrue(grants.allows(["type": "diagnostic", "operation": "system_summary"]))
+        XCTAssertTrue(grants.allows(["type": "diagnostic", "operation": "visible_windows"]))
+        XCTAssertFalse(grants.allows(["type": "diagnostic", "operation": "unknown"]))
+        XCTAssertFalse(grants.allows(["type": "command", "command": "echo test"]))
+        XCTAssertTrue(grants.allows(["type": "input", "action": "click"]))
+        XCTAssertTrue(grants.allows(["type": "accessibility", "action": "observe", "bundle_id": "com.apple.TextEdit"]))
+        XCTAssertFalse(grants.allows(["type": "unknown"]))
+
+        let noScreen = MacSupportGrants(screen: false, diagnostics: true, shell: true, input: false)
+        XCTAssertFalse(noScreen.allows(["type": "screenshot"]))
+        XCTAssertFalse(noScreen.allows(["type": "diagnostic", "operation": "visible_windows"]))
+        XCTAssertTrue(noScreen.allows(["type": "diagnostic", "operation": "running_processes"]))
+    }
+
+    func testSystemPermissionPreflightOnlyBlocksSelectedAssistanceCapabilities() {
+        let permissions = MacSupportSystemPermissions(screenCapture: false, accessibility: false)
+        let grants = MacSupportGrants(screen: true, diagnostics: true, shell: true, input: true)
+
+        XCTAssertEqual(permissions.missing(for: .assistance, grants: grants), [.screenCapture, .accessibility])
+        XCTAssertTrue(permissions.missing(for: .diagnostics, grants: grants).isEmpty)
+
+        let available = permissions.grantsAvailable(grants)
+        XCTAssertFalse(available.screen)
+        XCTAssertFalse(available.input)
+        XCTAssertTrue(available.diagnostics)
+        XCTAssertTrue(available.shell)
+    }
+
     func testDiagnosticsReportUsesRelaySchemaAndOmitsLogsByDefault() throws {
         let target = MacSupportTarget(id: "fixture-game", name: "Fixture Game", installFolder: nil)
         let report = MacSupportReportBuilder.make(target: target, includeLogs: false,

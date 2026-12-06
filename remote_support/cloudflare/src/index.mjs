@@ -18,6 +18,7 @@ const TOOLS = [
   { name: "run_remote_diagnostic", description: "Run one fixed, read-only host diagnostic operation while the owner's remote-assistance session is active and not paused.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, operation: { type: "string", enum: ["system_summary", "visible_windows", "running_processes"] } }, required: ["device_id", "operation"] } },
   { name: "run_remote_command", description: "Run one owner-authorized shell command while the owner's remote-assistance session is active and not paused. It runs as Game Installer's current user (PowerShell on Windows or zsh on macOS), with that account's file access. It does not bypass UAC, administrator approval, macOS permissions, or secure prompts.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, command: { type: "string", minLength: 1, maxLength: 4000 } }, required: ["device_id", "command"] } },
   { name: "send_remote_input", description: "Send one bounded mouse or keyboard action while the owner's remote-assistance session is active and not paused. Actions stop immediately when the owner pauses or disconnects and require the host's native Accessibility permission where applicable.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, action: { type: "string", enum: ["click", "move", "scroll", "key", "text"] }, x: { type: "integer", minimum: 0, maximum: 10000 }, y: { type: "integer", minimum: 0, maximum: 10000 }, delta: { type: "integer", minimum: -1200, maximum: 1200 }, key: { type: "string", enum: ["ENTER", "ESC", "TAB", "SPACE", "BACKSPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END", "CTRL+L", "CTRL+C", "CTRL+V"] }, text: { type: "string", maxLength: 200 } }, required: ["device_id", "action"] } },
+  { name: "remote_accessibility", description: "Inspect an app's native Accessibility controls and press or set a non-secure control without moving the pointer. Some target apps may bring themselves forward. Requires the owner's interactive-control grant and macOS Accessibility permission; the owner can pause or disconnect at any time.", inputSchema: { type: "object", properties: { device_id: { type: "string" }, action: { type: "string", enum: ["list_apps", "observe", "press", "set_value"] }, bundle_id: { type: "string", maxLength: 255 }, process_id: { type: "integer", minimum: 1 }, snapshot_id: { type: "string", maxLength: 64 }, element_id: { type: "string", maxLength: 64 }, value: { type: "string", maxLength: 1000 } }, required: ["device_id", "action"] } },
   { name: "get_remote_assistance_result", description: "Check or retrieve a one-time assistance action result; results expire after one minute.", inputSchema: { type: "object", properties: { request_id: { type: "string" } }, required: ["request_id"] } },
   { name: "pause_remote_control", description: "Pause all remote actions on an active assistance session. The device owner can also pause locally at any time.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
   { name: "end_remote_assistance", description: "End this supporter's remote-assistance session and revoke its device credential.", inputSchema: { type: "object", properties: { device_id: { type: "string" } }, required: ["device_id"] } },
@@ -198,7 +199,7 @@ export class SupportBroker {
       return json({ jsonrpc: "2.0", id, result: { protocolVersion: MCP_VERSION, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "game-installer-support", version: "1.1.0" } } });
     }
     if (message.method === "tools/list") {
-      const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "run_remote_command", "send_remote_input", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
+      const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "run_remote_command", "send_remote_input", "remote_accessibility", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
       const hasDiagnostics = supporter.scopes.includes("game-support:diagnostics");
       const hasAssistance = supporter.scopes.includes("game-support:remote-assist");
       const tools = TOOLS.filter((tool) => tool.name === "pair_device" || tool.name === "list_devices" ||
@@ -219,7 +220,7 @@ export class SupportBroker {
   }
 
   async callTool(supporter, name, args) {
-    const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "run_remote_command", "send_remote_input", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
+    const assistanceTools = new Set(["list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "run_remote_command", "send_remote_input", "remote_accessibility", "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"]);
     const requiredScope = assistanceTools.has(name) ? "game-support:remote-assist" : "game-support:diagnostics";
     const pairingOrListing = name === "pair_device" || name === "list_devices";
     if (pairingOrListing ? !supporter.scopes.some((scope) => ["game-support:diagnostics", "game-support:remote-assist"].includes(scope)) : !supporter.scopes.includes(requiredScope)) throw new HttpError(403, `The ${requiredScope} permission is required`);
@@ -234,6 +235,7 @@ export class SupportBroker {
       case "run_remote_diagnostic": return this.createAssistanceTask(supporter, args.device_id, { type: "diagnostic", operation: args.operation });
       case "run_remote_command": return this.createAssistanceTask(supporter, args.device_id, { type: "command", command: args.command });
       case "send_remote_input": return this.createAssistanceTask(supporter, args.device_id, { type: "input", action: args.action, x: args.x, y: args.y, delta: args.delta, key: args.key, text: args.text });
+      case "remote_accessibility": return this.createAssistanceTask(supporter, args.device_id, { type: "accessibility", action: args.action, bundle_id: args.bundle_id, process_id: args.process_id, snapshot_id: args.snapshot_id, element_id: args.element_id, value: args.value });
       case "get_remote_assistance_result": return this.getAssistanceResult(supporter, args.request_id);
       case "pause_remote_control": return this.pauseRemoteControl(supporter, args.device_id);
       case "end_remote_assistance": return this.endSupporterSession(supporter, args.device_id, "assistance");
@@ -262,13 +264,14 @@ export class SupportBroker {
     const gameId = String(body.game_id || "").trim().slice(0, 120);
     const gameName = String(body.game_name || "").trim().slice(0, 160);
     const sessionMode = body.session_mode === "assistance" ? "assistance" : "diagnostics";
+    const platform = ["macOS", "Windows"].includes(body.platform) ? body.platform : "unknown";
     if (!gameId || !gameName) throw new HttpError(400, "Select a game before starting support");
     const deviceId = crypto.randomUUID();
     const code = randomToken(12);
     const codeHash = await sha256(code);
     const now = this.now();
     await this.storage.put(`device:${deviceId}`, {
-      device_id: deviceId, game_id: gameId, game_name: gameName, session_mode: sessionMode, grants: { screen: false, commands: false, repair: false, control: false }, control_paused: true, status: "pairing",
+      device_id: deviceId, game_id: gameId, game_name: gameName, session_mode: sessionMode, platform, grants: { screen: false, commands: false, repair: false, control: false }, control_paused: true, status: "pairing",
       pair_hash: codeHash, pair_expires_at: now + PAIR_TTL_MS, pairing_request_id: null,
       token_hash: null, owner_sub: null, owner_name: null, created_at: now,
       last_seen: now, session_expires_at: null, pending_request: null,
@@ -510,7 +513,7 @@ export class SupportBroker {
     return [...rows.values()].filter((d) => d.status === "active" && d.owner_sub === supporter.sub && d.session_expires_at > now &&
       ((d.session_mode === "assistance" && supporter.scopes.includes("game-support:remote-assist")) ||
        ((d.session_mode || "diagnostics") === "diagnostics" && supporter.scopes.includes("game-support:diagnostics"))))
-      .map((d) => ({ device_id: d.device_id, game_id: d.game_id, game_name: d.game_name, status: d.status, session_mode: d.session_mode, grants: d.grants, control_paused: d.control_paused }));
+      .map((d) => ({ device_id: d.device_id, game_id: d.game_id, game_name: d.game_name, status: d.status, session_mode: d.session_mode, platform: d.platform || "unknown", grants: d.grants, control_paused: d.control_paused }));
   }
 
   async ownedActiveDevice(supporter, id) {
@@ -534,12 +537,21 @@ export class SupportBroker {
     if (task.type === "diagnostic" && (!device.grants.commands || !["system_summary", "visible_windows", "running_processes"].includes(task.operation))) throw new HttpError(403, "This diagnostic operation is not enabled for the session");
     if (task.type === "command" && (!device.grants.repair || typeof task.command !== "string" || !task.command.trim() || task.command.length > 4000 || task.command.includes("\0"))) throw new HttpError(403, "Remote commands are not enabled or the command is invalid");
     if (task.type === "input" && !device.grants.control) throw new HttpError(403, "The device owner has not enabled interactive control");
+    if (task.type === "accessibility" && !device.grants.control) throw new HttpError(403, "The device owner has not enabled interactive control");
+    if (task.type === "accessibility" && device.platform !== "macOS") throw new HttpError(403, "App-scoped Accessibility control is available only for macOS sessions");
     if (task.type === "screenshot" && task.window_id && !/^\d{1,20}$/.test(task.window_id)) throw new HttpError(400, "Window id is invalid");
     if (task.type === "input" && !["click", "move", "scroll", "key", "text"].includes(task.action)) throw new HttpError(400, "Input action is not supported");
     if (task.type === "input" && task.action === "text" && (typeof task.text !== "string" || !task.text.length || task.text.length > 200)) throw new HttpError(400, "Text input must be 1 to 200 characters");
     if (task.type === "input" && task.action === "key" && !["ENTER", "ESC", "TAB", "SPACE", "BACKSPACE", "DELETE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "END", "CTRL+L", "CTRL+C", "CTRL+V"].includes(task.key)) throw new HttpError(400, "Keyboard key is not in the supported list");
     if (task.type === "input" && ["click", "move"].includes(task.action) && (!Number.isInteger(task.x) || !Number.isInteger(task.y) || task.x < 0 || task.y < 0 || task.x > 10000 || task.y > 10000)) throw new HttpError(400, "Mouse coordinates are invalid");
     if (task.type === "input" && task.action === "scroll" && (!Number.isInteger(task.delta) || task.delta < -1200 || task.delta > 1200)) throw new HttpError(400, "Scroll amount is invalid");
+    if (task.type === "accessibility") {
+      if (!["list_apps", "observe", "press", "set_value"].includes(task.action)) throw new HttpError(400, "Accessibility action is not supported");
+      if (task.action !== "list_apps" && (typeof task.bundle_id !== "string" || !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(task.bundle_id) || task.bundle_id.length > 255)) throw new HttpError(400, "App bundle ID is invalid");
+      if (task.process_id !== undefined && (!Number.isInteger(task.process_id) || task.process_id < 1 || task.process_id > 2147483647)) throw new HttpError(400, "App process ID is invalid");
+      if (["press", "set_value"].includes(task.action) && (typeof task.snapshot_id !== "string" || task.snapshot_id.length > 64 || typeof task.element_id !== "string" || !/^w\d+(?:\.\d+)*$/.test(task.element_id))) throw new HttpError(400, "Accessibility element reference is invalid");
+      if (task.action === "set_value" && (typeof task.value !== "string" || task.value.length > 1000 || task.value.includes("\0"))) throw new HttpError(400, "Accessibility value is invalid");
+    }
     if (device.pending_request) {
       const previous = await this.storage.get(`assistance:${device.pending_request}`);
       if (!previous || previous.expires_at <= this.now() || ["read", "rejected", "expired"].includes(previous.status)) {
@@ -578,7 +590,7 @@ export class SupportBroker {
       return { status: "rejected" };
     }
     if (device.control_paused) throw new HttpError(403, "Remote access is paused on the device");
-    if (request.task.type === "input" && !device.grants.control) throw new HttpError(403, "Interactive control is not active");
+    if (["input", "accessibility"].includes(request.task.type) && !device.grants.control) throw new HttpError(403, "Interactive control is not active");
     if (["windows", "screenshot"].includes(request.task.type) && !device.grants.screen) throw new HttpError(403, "Screen sharing is not enabled");
     if (request.task.type === "diagnostic" && !device.grants.commands) throw new HttpError(403, "Diagnostic operations are not enabled");
     if (request.task.type === "command" && !device.grants.repair) throw new HttpError(403, "Remote commands are not enabled");

@@ -63,12 +63,12 @@ class RelayClient:
         except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, ConnectionError) as exc:
             raise RelayConnectionError("Could not reach the support relay") from exc
 
-    def start_pairing(self, game, session_mode="diagnostics"):
+    def start_pairing(self, game, session_mode="diagnostics", platform="Windows"):
         if game is None:
             game_id, game_name = "windows-general", "Windows PC (general assistance)"
         else:
             game_id, game_name = game.id, game.name
-        return self.post("/v1/device/pairing", {"game_id": game_id, "game_name": game_name, "session_mode": session_mode})
+        return self.post("/v1/device/pairing", {"game_id": game_id, "game_name": game_name, "session_mode": session_mode, "platform": platform})
 
     def poll_device(self, *, pairing_code=None, device_token=None):
         return self.post("/v1/device/poll", {"pairing_code": pairing_code, "device_token": device_token})
@@ -138,6 +138,9 @@ class RelayClient:
 
     def supporter_input(self, device_id, action, **parameters):
         return self.supporter_call("send_remote_input", {"device_id": device_id, "action": action, **parameters})
+
+    def supporter_accessibility(self, device_id, action, **parameters):
+        return self.supporter_call("remote_accessibility", {"device_id": device_id, "action": action, **parameters})
 
     def supporter_get_assistance_result(self, request_id):
         return self.supporter_call("get_remote_assistance_result", {"request_id": request_id})

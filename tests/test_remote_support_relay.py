@@ -121,7 +121,7 @@ class RemoteSupportRelayTests(unittest.TestCase):
             {tool["name"] for tool in tools},
             {"pair_device", "list_devices", "request_diagnostics", "get_diagnostics", "end_diagnostics_session",
              "list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "send_remote_input",
-             "run_remote_command",
+             "run_remote_command", "remote_accessibility",
              "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"},
         )
         pair_tool = next(tool for tool in tools if tool["name"] == "pair_device")
@@ -130,7 +130,7 @@ class RemoteSupportRelayTests(unittest.TestCase):
 
     def test_remote_assistance_uses_owner_grants_and_pause_blocks_all(self):
         game = type("Game", (), {"id": "assist", "name": "Assist Game"})()
-        pairing = self.device.start_pairing(game, session_mode="assistance")
+        pairing = self.device.start_pairing(game, session_mode="assistance", platform="macOS")
         self.assertGreaterEqual(len(pairing["pairing_code"]), 12)
         self.supporter.supporter_pair(pairing["pairing_code"])
         pair_event = self.device.poll_device(pairing_code=pairing["pairing_code"])["event"]
@@ -156,6 +156,9 @@ class RemoteSupportRelayTests(unittest.TestCase):
              {"exit_code": 0, "stdout": "ok"}, None),
             (lambda: self.supporter.supporter_input(pairing["device_id"], "key", key="ENTER"),
              {"status": "sent"}, {"status": "sent"}),
+            (lambda: self.supporter.supporter_accessibility(pairing["device_id"], "list_apps"),
+             {"apps": [{"bundle_id": "com.apple.TextEdit", "process_id": 42, "name": "TextEdit", "frontmost": False}]},
+             {"apps": [{"bundle_id": "com.apple.TextEdit", "process_id": 42, "name": "TextEdit", "frontmost": False}]}),
         ]
         for start, published, expected in cases:
             request = start()
@@ -181,6 +184,7 @@ class RemoteSupportRelayTests(unittest.TestCase):
             lambda: self.supporter.supporter_run_diagnostic(pairing["device_id"], "system_summary"),
             lambda: self.supporter.supporter_run_command(pairing["device_id"], "Write-Output blocked"),
             lambda: self.supporter.supporter_input(pairing["device_id"], "key", key="ENTER"),
+            lambda: self.supporter.supporter_accessibility(pairing["device_id"], "list_apps"),
         )
         for call in blocked:
             with self.assertRaisesRegex(RuntimeError, "paused"):

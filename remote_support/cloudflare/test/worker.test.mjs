@@ -78,8 +78,8 @@ async function tool(name, args = {}, tokenPromise = accessToken()) {
   return response.result.structuredContent;
 }
 
-async function pairDevice(gameId = "puzzle", gameName = "Puzzle Game") {
-  const pairing = await post("/v1/device/pairing", { game_id: gameId, game_name: gameName });
+async function pairDevice(gameId = "puzzle", gameName = "Puzzle Game", platform = "Windows") {
+  const pairing = await post("/v1/device/pairing", { game_id: gameId, game_name: gameName, platform });
   const claimed = await tool("pair_device", { pairing_code: pairing.pairing_code });
   const device = new DeviceClient(pairing.pairing_code);
   const event = (await device.poll()).event;
@@ -216,6 +216,7 @@ test("OAuth auth, resource challenge, and owner isolation reject unauthorized su
   assert.equal(wrongOwner.status, 401);
   const diagnosticTools = await post("/mcp", { jsonrpc: "2.0", id: 3, method: "tools/list" }, await accessToken());
   assert.equal(diagnosticTools.result.tools.some((item) => item.name === "send_remote_input"), false);
+  assert.equal(diagnosticTools.result.tools.some((item) => item.name === "remote_accessibility"), false);
   assert.equal(diagnosticTools.result.tools.some((item) => item.name === "run_remote_command"), false);
   await assert.rejects(() => post("/v1/device/poll", { pairing_code: "bad-pairing-code-123456" }), { status: 401 });
 });
@@ -225,6 +226,7 @@ test("OAuth accepts URL audience with a trailing slash and advertises diagnostic
   const response = await post("/mcp", { jsonrpc: "2.0", id: 5, method: "tools/list" }, slashAudienceToken);
   assert.equal(response.result.tools.some((item) => item.name === "request_diagnostics"), true);
   assert.equal(response.result.tools.some((item) => item.name === "run_remote_command"), false);
+  assert.equal(response.result.tools.some((item) => item.name === "remote_accessibility"), false);
 
   const metadata = await fetch(`${origin}/.well-known/oauth-protected-resource`);
   assert.equal(metadata.status, 200);
@@ -265,7 +267,7 @@ test("session expires after inactivity and alarm deletes expired reports", async
 test("remote assistance requires its own OAuth scope, an assistance pairing, and local capability grants", async () => {
   const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
   const diagnosticsOnlyToken = accessToken(ownerSubject, "game-support:diagnostics");
-  const pairing = await post("/v1/device/pairing", { game_id: "assist", game_name: "Assist Game", session_mode: "assistance" });
+  const pairing = await post("/v1/device/pairing", { game_id: "assist", game_name: "Assist Game", session_mode: "assistance", platform: "macOS" });
   const pending = new DeviceClient(pairing.pairing_code);
   await assert.rejects(() => tool("pair_device", { pairing_code: pairing.pairing_code }, accessToken(ownerSubject, "game-support:diagnostics")), /remote-assist permission is required to pair/);
   await tool("pair_device", { pairing_code: pairing.pairing_code }, assistanceToken);
@@ -283,6 +285,20 @@ test("remote assistance requires its own OAuth scope, an assistance pairing, and
   assert.deepEqual(listed[0].grants, { screen: true, commands: true, repair: true, control: true });
   assert.equal(listed[0].control_paused, false);
   await assert.rejects(() => tool("list_remote_windows", { device_id: pairing.device_id }, diagnosticsOnlyToken), /remote-assist permission is required/);
+
+  const appList = await tool("remote_accessibility", { device_id: pairing.device_id, action: "list_apps" }, assistanceToken);
+  const appListEvent = (await device.poll()).event;
+  assert.deepEqual(appListEvent.task, { type: "accessibility", action: "list_apps" });
+  await device.assistanceDecision(appList.request_id, true);
+  const appListResult = { apps: [{ bundle_id: "com.apple.TextEdit", process_id: 123, name: "TextEdit", frontmost: false }] };
+  await device.assistanceResult(appList.request_id, appListResult);
+  assert.deepEqual(await tool("get_remote_assistance_result", { request_id: appList.request_id }, assistanceToken), { status: "ready", result: appListResult });
+
+  const observe = await tool("remote_accessibility", { device_id: pairing.device_id, action: "observe", bundle_id: "com.apple.TextEdit", process_id: 123 }, assistanceToken);
+  assert.deepEqual((await device.poll()).event.task, { type: "accessibility", action: "observe", bundle_id: "com.apple.TextEdit", process_id: 123 });
+  await device.assistanceDecision(observe.request_id, false);
+  assert.equal((await tool("get_remote_assistance_result", { request_id: observe.request_id }, assistanceToken)).status, "rejected");
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "set_value", bundle_id: "com.apple.TextEdit", snapshot_id: "snapshot", element_id: "w0.1", value: "x".repeat(1001) }, assistanceToken), /invalid/);
 
   const task = await tool("run_remote_diagnostic", { device_id: pairing.device_id, operation: "system_summary" }, assistanceToken);
   const event = (await device.poll()).event;
@@ -431,6 +447,7 @@ test("an active assistance session applies the capabilities explicitly approved 
   const listed = (await tool("list_devices", {}, assistanceToken)).devices;
   assert.deepEqual(listed[0].grants, { screen: true, commands: true, repair: true, control: true });
   assert.equal(listed[0].control_paused, false);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "list_apps" }, assistanceToken), /only for macOS sessions/);
 
   const tasks = [
     [() => tool("list_remote_windows", { device_id: pairing.device_id }, assistanceToken), { windows: [] }, true],
@@ -457,6 +474,7 @@ test("unapproved assistance capabilities remain unavailable", async () => {
   const { pairing, device } = await pairAssistance("selected", "Selected Capabilities", { screen: true, commands: false, repair: false, control: false });
   const session = (await tool("list_devices", {}, assistanceToken)).devices.find((item) => item.device_id === pairing.device_id);
   assert.deepEqual(session.grants, { screen: true, commands: false, repair: false, control: false });
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "list_apps" }, assistanceToken), /not enabled/);
   await assert.rejects(() => tool("run_remote_diagnostic", { device_id: pairing.device_id, operation: "system_summary" }, assistanceToken), /not enabled/);
   await assert.rejects(() => tool("run_remote_command", { device_id: pairing.device_id, command: "echo blocked" }, assistanceToken), /not enabled/);
   await assert.rejects(() => tool("send_remote_input", { device_id: pairing.device_id, action: "key", key: "ENTER" }, assistanceToken), /not enabled/);
