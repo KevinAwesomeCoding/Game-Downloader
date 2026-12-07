@@ -6,7 +6,7 @@ enum UpdateModelChecks {
         let hash = String(repeating: "a", count: 64)
         let release = AppUpdater.Release(
             tag_name: "v1.4-20261027-84",
-            html_url: URL(string: "https://gitlab.com/example/app/-/releases/v1.4-20261027-84")!,
+            html_url: URL(string: "https://github.com/example/app/releases/tag/v1.4-20261027-84")!,
             body: "Release notes",
             assets: [.init(name: "GameInstaller-macOS-arm64.zip",
                            browser_download_url: URL(string: "https://example.invalid/app.zip")!, digest: "sha256:" + hash)]

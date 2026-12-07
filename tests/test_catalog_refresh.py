@@ -24,7 +24,7 @@ class CatalogRefreshTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch('main._prefs_dir', return_value=root):
             prefs = Path(root) / 'prefs.json'
             for url, expected in (
-                ('https://gitlab.com/kevinanil-projects/Game-Downloader/-/raw/main/games.json', CONFIG['manifest_url']),
+                ('https://raw.githubusercontent.com/KevinAwesomeCoding/Game-Downloader/main/games.json', CONFIG['manifest_url']),
                 ('https://example.com/my-games.json', 'https://example.com/my-games.json'),
             ):
                 prefs.write_text(json.dumps({'catalog_url': url}), encoding='utf-8')

@@ -26,9 +26,6 @@ final class AppModel: ObservableObject {
         let defaultURL = "https://api.github.com/repos/KevinAwesomeCoding/Game-Downloader/contents/games.json?ref=main"
         let previous = [
             "https://raw.githubusercontent.com/KevinAwesomeCoding/Game-Downloader/main/games.json",
-            "https://gitlab.com/kevinanil-projects/Game-Downloader/-/raw/main/games.json",
-            "https://gitlab.com/api/v4/projects/88321703/releases/permalink/latest/downloads/games.json",
-            "https://gitlab.com/kevinanil-projects/Game-Downloader/-/releases/permalink/latest/downloads/games.json",
         ]
         if current == nil || previous.contains(current ?? "") {
             UserDefaults.standard.set(defaultURL, forKey: "catalogURL")

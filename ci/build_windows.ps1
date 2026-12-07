@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-# GitLab's Windows checkout path is too deep for Chromium's resource files.
+# Windows checkout paths can be too deep for Chromium's resource files.
 # Build through a short drive alias while artifacts still land in the checkout.
 if (Test-Path 'R:\') { throw 'Build drive R: is already in use.' }
 subst R: $env:CI_PROJECT_DIR

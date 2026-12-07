@@ -101,9 +101,6 @@ CONFIG = {
 }
 PREVIOUS_CATALOG_URLS = {
     "https://raw.githubusercontent.com/KevinAwesomeCoding/Game-Downloader/main/games.json",
-    "https://gitlab.com/kevinanil-projects/Game-Downloader/-/raw/main/games.json",
-    "https://gitlab.com/api/v4/projects/88321703/releases/permalink/latest/downloads/games.json",
-    "https://gitlab.com/kevinanil-projects/Game-Downloader/-/releases/permalink/latest/downloads/games.json",
 }
 
 # Bundled fallback manifest, looked up next to this file / the exe.
@@ -1682,9 +1679,8 @@ class UpdateChecker(QObject):
             )
             _log.debug("UpdateChecker: tag_name from API = %r", tag)
 
-            # GitHub Releases does not expose the custom commit-history fields
-            # used by the former GitLab manifest. Compare release tags directly
-            # so users see every commit since the version installed on Windows.
+            # Compare release tags directly so users see every commit since
+            # the version installed on Windows.
             if data and tag:
                 history = release_change_history(VERSION, tag)
                 if history:
