@@ -58,6 +58,7 @@ $common = @('--windowed', '--uac-admin', '--noupx', '--icon', 'assets/icons/game
     '--add-data', 'remote_support/winreach/node_modules;WinReach/node_modules',
     '--add-data', 'build/host-resolver/HostResolver;HostResolver',
     '--add-data', 'games.json;.', '--add-data', 'assets/fonts;assets/fonts', '--add-data', 'bin/7z.exe;bin', '--add-data', 'bin/7z.dll;bin',
+    '--add-data', 'assets/icons/game-installer.png;assets/icons',
     '--runtime-hook', 'tools/windows_dll_safety_hook.py', '--name', 'GameInstaller')
 
 & $python @pythonArgs -m PyInstaller --onedir --contents-directory . @common main.py

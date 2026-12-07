@@ -67,7 +67,7 @@ try:
         Qt, QObject, QThread, QThreadPool, QRunnable, QSize, QRect, QPoint,
         QTimer, QVariantAnimation, QEasingCurve, QRectF, pyqtSignal, pyqtSlot,
     )
-    from PyQt6.QtGui import QPixmap, QImage, QPainter, QPainterPath, QCursor, QColor, QFont, QFontDatabase, QPen
+    from PyQt6.QtGui import QPixmap, QImage, QPainter, QPainterPath, QCursor, QColor, QFont, QFontDatabase, QPen, QIcon
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout,
         QHBoxLayout, QScrollArea, QFrame, QStackedWidget, QDialog, QLineEdit,
@@ -3879,21 +3879,20 @@ class GameCard(QFrame):
         self.thumb.setFixedHeight(self.THUMB_H)
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb.setText("Loading image…")
-        self.favorite_btn = QPushButton("★" if is_favorite else "☆", self.thumb_container)
+        self.favorite_btn = QPushButton("★ Saved" if is_favorite else "☆ Favorite")
         self.favorite_btn.setObjectName("FavoriteButton")
-        self.favorite_btn.setFixedSize(36, 36)
-        self.favorite_btn.move(self.CARD_W - 46, 10)
+        self.favorite_btn.setFixedHeight(28)
         self.favorite_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.favorite_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.favorite_btn.setToolTip("Remove from favorites" if is_favorite else "Add to favorites")
         self.favorite_btn.setAccessibleName(self.favorite_btn.toolTip())
         self.favorite_btn.setStyleSheet(
-            "QPushButton#FavoriteButton { background: rgba(10, 16, 28, 205); color: #facc15; "
-            "border: 1px solid rgba(255,255,255,75); border-radius: 18px; font-size: 22px; }"
-            "QPushButton#FavoriteButton:hover { background: rgba(10, 16, 28, 245); }"
+            "QPushButton#FavoriteButton { background: rgba(10, 16, 28, 110); color: #facc15; "
+            "border: 1px solid rgba(255,255,255,65); border-radius: 7px; "
+            "padding: 3px 8px; font-size: 11px; font-weight: 700; }"
+            "QPushButton#FavoriteButton:hover { background: rgba(10, 16, 28, 210); }"
         )
         self.favorite_btn.clicked.connect(lambda: on_favorite(game) if on_favorite else None)
-        self.favorite_btn.raise_()
         root.addWidget(self.thumb_container)
         self._normal_art = None
         self._hovered = False
@@ -3906,10 +3905,14 @@ class GameCard(QFrame):
         body.setContentsMargins(14, 0, 14, 0)
         body.setSpacing(6)
 
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
         title = QLabel(game.name)
         title.setObjectName("CardTitle")
         title.setWordWrap(True)
-        body.addWidget(title)
+        title_row.addWidget(title, 1)
+        title_row.addWidget(self.favorite_btn, 0, Qt.AlignmentFlag.AlignTop)
+        body.addLayout(title_row)
 
         if not installed:
             desc = QLabel(game.description)
@@ -8179,6 +8182,9 @@ def app_style():
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(CONFIG["window_title"])
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icons", "game-installer.png")
+    app_icon = QIcon(icon_path)
+    app.setWindowIcon(app_icon)
     app.setStyle("Fusion")
     app.setStyleSheet(app_style())
 
@@ -8191,6 +8197,7 @@ def main():
     sweep_cache()
 
     window = MainWindow()
+    window.setWindowIcon(app_icon)
     window.show()
     sys.exit(app.exec())
 

@@ -249,6 +249,7 @@ jobs:
           --add-data "games.json;."
           --add-data "bin/7z.exe;bin"
           --add-data "bin/7z.dll;bin"
+          --add-data "assets/icons/game-installer.png;assets/icons"
           --name "GameInstaller"
           main.py
 
