@@ -3738,5 +3738,36 @@
       "confidence": "Low"
     },
     "cardColor": "#5B4831"
+  },
+  {
+    "id": "one-more-lawn",
+    "steamAppId": "5378110",
+    "name": "One More Lawn",
+    "source": "https://online-fix.me/games/simulator/18311-one-more-lawn-po-seti.html",
+    "description": "Mow lawns and complete jobs solo or with friends in online co-op.",
+    "version": "1.0.6",
+    "size": "2 GB available space",
+    "players": "Solo or up to 6 players online co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5378110/header.jpg",
+    "launchExecutable": "OneMoreLawn.exe",
+    "zipUrl": "https://gofile.io/d/24uDJPN4",
+    "zipBackupUrl": "https://filekeeper.net/carqim53sh8k/One.More.Lawn.v1.0.6-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/TsC0SuzA",
+    "fixBackupUrl": "https://filekeeper.net/v6dy07kkj7n3/OneMoreLawn_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "Windows 10 64-bit",
+      "cpu": "Intel Core i5-4460 / AMD Ryzen 3 1200",
+      "ram": "8 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 960 / AMD Radeon RX 460 (2 GB VRAM)",
+      "directx": "Version 11",
+      "storage": "2 GB available space"
+    },
+    "requirementsPlatform": "Windows",
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "This Windows build has not been verified on Mac.",
+      "confidence": "Low"
+    }
   }
 ]
