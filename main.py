@@ -72,7 +72,8 @@ try:
         QApplication, QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout,
         QHBoxLayout, QScrollArea, QFrame, QStackedWidget, QDialog, QLineEdit,
         QProgressBar, QFileDialog, QMessageBox, QSizePolicy, QLayout, QCheckBox,
-        QComboBox, QPlainTextEdit, QMenu, QGraphicsOpacityEffect, QGraphicsBlurEffect, QGraphicsEffect,
+        QComboBox, QPlainTextEdit, QMenu, QTreeWidget, QTreeWidgetItem,
+        QGraphicsOpacityEffect, QGraphicsBlurEffect, QGraphicsEffect,
     )
 except ImportError as _qt_err:
     _msg = (
@@ -6034,6 +6035,9 @@ class RemoteAssistanceWorker(QThread):
     pairing_requested = pyqtSignal(object)
     action_approved = pyqtSignal(str, object)
     input_active = pyqtSignal(str)
+    action_activity = pyqtSignal(object, object)
+    action_blocked = pyqtSignal(object, str)
+    session_connected = pyqtSignal(str, object)
     remote_pause = pyqtSignal()
     error = pyqtSignal(str)
 
@@ -6137,10 +6141,12 @@ class RemoteAssistanceWorker(QThread):
                     self._retry(lambda: self.client.pause_assistance(self.device_token, paused=False), "activating the full session")
                     self._synced_pause = False
                     self.status_changed.emit(f"Connected supporter: {event.get('supporter_name', 'supporter')}. Full session access is active until you pause or disconnect.")
+                    self.session_connected.emit(str(event.get("supporter_name", "supporter")), dict(self._grants))
                 elif event.get("type") == "assistance_request":
                     task = event.get("task") or {}
                     if self._control_paused.is_set():
                         self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], False), "declining an action while remote access is paused")
+                        self.action_blocked.emit(task, "Remote access was paused before this action could run.")
                         continue
                     approved = self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], True), "accepting the remote action")
                     if not approved or approved.get("status") != "approved": continue
@@ -6158,6 +6164,7 @@ class RemoteAssistanceWorker(QThread):
                         if result is None: break
                         if "result" not in result: result = {"error": "The local action did not produce a result"}
                         else: result = result["result"]
+                    self.action_activity.emit(task, result)
                     published = self._retry(lambda: self.client.publish_assistance_result(self.device_token, event["request_id"], result), "returning the action result")
                     if published: self.status_changed.emit("Remote action completed and its result was shared with the connected supporter.")
         except Exception as exc:
@@ -6179,6 +6186,8 @@ class RemoteAssistanceDialog(QDialog):
     def __init__(self, game, parent=None):
         super().__init__(parent)
         self.game = game; self.worker = None
+        self._activity_session_active = False
+        self._owner_disconnect_requested = False
         self.game_name = game.name if game is not None else "Windows PC (general assistance)"
         self.setWindowTitle("Remote assistance — " + self.game_name)
         self.resize(690, 420)
@@ -6206,17 +6215,35 @@ class RemoteAssistanceDialog(QDialog):
         close = QPushButton("Close"); close.clicked.connect(self.reject)
         for item in (self.start_button, self.stop_command_button, self.pause_button, self.disconnect_button, close): row.addWidget(item)
         root.addLayout(row)
+        self.activity_feed = QTreeWidget()
+        self.activity_feed.setHeaderHidden(True)
+        self.activity_feed.setRootIsDecorated(True)
+        self.activity_feed.setWordWrap(True)
+        self.activity_feed.setUniformRowHeights(False)
+        self.activity_feed.setMinimumHeight(115)
+        self.activity_feed.setMaximumHeight(230)
+        self.activity_feed.setToolTip("Session activity is kept in memory and cleared when a new assistance session starts.")
+        self.activity_heading = QLabel("Activity · session only · newest first · expand an entry for details")
+        self.activity_heading.setObjectName("SubInfo")
+        root.addWidget(self.activity_heading)
+        root.addWidget(self.activity_feed, 1)
 
     def _start(self):
+        self.activity_feed.clear()
+        self._activity_session_active = False
+        self._owner_disconnect_requested = False
         try: client = RelayClient(self.relay_url.text().strip(), timeout=3)
         except ValueError as exc:
             QMessageBox.warning(self, "Relay address", str(exc)); return
         self.worker = RemoteAssistanceWorker(client, self.game)
-        self.worker.pairing_ready.connect(lambda code: self.pairing_code.setText(f"One-time assistance code: {code}\nExpires in 5 minutes"))
+        self.worker.pairing_ready.connect(self._pairing_ready)
         self.worker.status_changed.connect(self.status.setText)
         self.worker.pairing_requested.connect(self._pairing_prompt)
         self.worker.action_approved.connect(self._execute_action)
         self.worker.input_active.connect(lambda action: self.control_status.setText(f"Remote access active — latest action: {action}"))
+        self.worker.action_activity.connect(self._log_remote_action)
+        self.worker.action_blocked.connect(self._log_blocked_action)
+        self.worker.session_connected.connect(self._log_session_connected)
         self.worker.remote_pause.connect(self._remote_pause_detected)
         self.worker.error.connect(lambda message: self.status.setText(f"Connection error: {message}"))
         self.worker.finished.connect(self._finished)
@@ -6235,7 +6262,13 @@ class RemoteAssistanceDialog(QDialog):
             self.pause_button.setText("Pause access")
             self.worker._control_paused.clear()
             self.worker.proposed_token = secrets.token_urlsafe(32)
+        else:
+            self._add_activity("Pairing request declined", f"{request.get('supporter_name', 'The supporter')} was not connected.")
         self.worker.respond({"allow": allowed, "grants": grants})
+
+    def _pairing_ready(self, code):
+        self.pairing_code.setText(f"One-time assistance code: {code}\nExpires in 5 minutes")
+        self._add_activity("Pairing code created", "A one-time code is ready to share with the intended supporter.")
 
     def _execute_action(self, request_id, task):
         if self.worker and self.worker._control_paused.is_set():
@@ -6298,15 +6331,21 @@ class RemoteAssistanceDialog(QDialog):
         self.worker.set_control_paused(paused)
         if paused:
             self._stop_command()
+        self._add_activity("Access paused on this PC" if paused else "Access resumed on this PC",
+                           "Remote actions are blocked until access is resumed." if paused else "Remote actions are available again within this session.")
         self.pause_button.setText("Resume access" if paused else "Pause access")
         self.control_status.setText("Remote access paused locally — all screenshots, commands, diagnostics, and input are blocked" if paused else "Remote access active — Pause blocks all remote actions")
 
     def _remote_pause_detected(self):
         self._stop_command()
+        self._add_activity("Access paused by supporter", "Remote actions are blocked until you resume access or disconnect.")
         self.pause_button.setText("Resume access")
         self.control_status.setText("Remote access paused by the supporter. You can resume it or disconnect.")
 
     def _disconnect(self):
+        if self.worker and self.worker.isRunning() and self.disconnect_button.isEnabled():
+            self._owner_disconnect_requested = True
+            self._add_activity("Access disconnected on this PC", "The owner ended the support session.")
         if self.command_thread and self.command_thread.isRunning():
             self.command_thread.cancel()
             self.stop_command_button.setEnabled(False)
@@ -6314,6 +6353,9 @@ class RemoteAssistanceDialog(QDialog):
             self.worker.stop(); self.disconnect_button.setEnabled(False); self.status.setText("Disconnecting and revoking device access…")
 
     def _finished(self):
+        if self._activity_session_active and not self._owner_disconnect_requested:
+            self._add_activity("Support session ended", "The remote session ended or expired.")
+        self._activity_session_active = False
         self.start_button.setEnabled(True); self.relay_url.setEnabled(True); self.disconnect_button.setEnabled(False); self.pause_button.setEnabled(False); self.stop_command_button.setEnabled(False)
         self.access.setText("Access: none")
         self.control_status.setText("Remote access inactive")
@@ -6332,6 +6374,100 @@ class RemoteAssistanceDialog(QDialog):
             self.command_thread.cancel()
             self.command_thread.wait(3_000)
         super().closeEvent(event)
+
+    def _add_activity(self, title, details):
+        timestamp = datetime.now().astimezone().strftime("%I:%M:%S %p").lstrip("0")
+        item = QTreeWidgetItem([f"{timestamp}  {title}"])
+        item.setToolTip(0, "Expand to see details")
+        detail = QTreeWidgetItem([str(details or "No additional details.")])
+        detail.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        item.addChild(detail)
+        self.activity_feed.insertTopLevelItem(0, item)
+        if self.activity_feed.topLevelItemCount() > 250:
+            self.activity_feed.takeTopLevelItem(250)
+
+    def _log_session_connected(self, supporter, grants):
+        self._activity_session_active = True
+        enabled = [label for key, label in (
+            ("screen", "screen capture"), ("commands", "diagnostics"),
+            ("repair", "PowerShell commands"), ("control", "mouse and keyboard control"),
+        ) if grants.get(key)]
+        self._add_activity("Supporter connected", f"{supporter} connected. Enabled capabilities: {', '.join(enabled) or 'none'}.")
+
+    def _log_blocked_action(self, task, reason):
+        self._add_activity("Remote action blocked while paused", self._remote_action_details(task, {}, reason))
+
+    def _log_remote_action(self, task, result):
+        task = task if isinstance(task, dict) else {}
+        result = result if isinstance(result, dict) else {}
+        kind = task.get("type")
+        if result.get("error"):
+            title = {
+                "command": "PowerShell command failed",
+                "screenshot": "Screenshot failed",
+                "windows": "Window list failed",
+                "diagnostic": "System diagnostics failed",
+                "input": "Mouse/keyboard action failed",
+            }.get(kind, "Remote action failed")
+        elif kind == "windows":
+            title = "Window list viewed"
+        elif kind == "screenshot":
+            title = "Screenshot captured"
+        elif kind == "diagnostic":
+            title = "System diagnostics completed"
+        elif kind == "command":
+            if result.get("cancelled"):
+                title = "PowerShell command stopped"
+            elif result.get("timed_out"):
+                title = "PowerShell command timed out"
+            else:
+                title = "PowerShell command completed"
+            if result.get("exit_code") not in (None, 0) and not result.get("timed_out") and not result.get("cancelled"):
+                title = "PowerShell command exited with an error"
+        elif kind == "input":
+            title = "Mouse/keyboard action used"
+        else:
+            title = "Remote action completed"
+        self._add_activity(title, self._remote_action_details(task, result))
+
+    @staticmethod
+    def _remote_action_details(task, result, error=None):
+        task = task if isinstance(task, dict) else {}
+        result = result if isinstance(result, dict) else {}
+        kind = task.get("type")
+        lines = []
+        if kind == "command":
+            lines.append("Command:\n" + str(task.get("command", "(command unavailable)")))
+            if result.get("exit_code") is not None:
+                lines.append(f"Exit code: {result['exit_code']}")
+            if result.get("timed_out"):
+                lines.append("The command reached its time limit.")
+            if result.get("cancelled"):
+                lines.append("The command was stopped.")
+        elif kind == "diagnostic":
+            lines.append(f"Operation: {task.get('operation', 'fixed diagnostic')}")
+        elif kind == "windows":
+            windows = result.get("windows")
+            lines.append(f"Visible windows returned: {len(windows) if isinstance(windows, list) else 0}. Window titles are not stored in this activity feed.")
+        elif kind == "screenshot":
+            lines.append(f"Selected window ID: {task.get('window_id') or 'primary display'}")
+        elif kind == "input":
+            action = task.get("action", "input")
+            if action == "text":
+                lines.append("Text input was sent. Entered text is not stored in this activity feed.")
+            else:
+                lines.append(f"Input action: {action}")
+                if task.get("key"):
+                    lines.append(f"Key: {task['key']}")
+                if task.get("x") is not None and task.get("y") is not None:
+                    lines.append(f"Position: {task['x']}, {task['y']}")
+        else:
+            lines.append(f"Action type: {kind or 'unknown'}")
+        if error:
+            lines.append(f"Result: {error}")
+        elif result.get("error"):
+            lines.append(f"Result: {result['error']}")
+        return "\n".join(lines)
 
 
 class SupportReportDialog(QDialog):

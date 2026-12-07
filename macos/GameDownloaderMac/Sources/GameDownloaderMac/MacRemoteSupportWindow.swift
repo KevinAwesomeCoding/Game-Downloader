@@ -265,6 +265,53 @@ struct MacRemoteSupportWindow: View {
                 }
                 .buttonStyle(.bordered)
             }
+
+            GroupBox {
+                if controller.activityLog.isEmpty {
+                    Text("Activity will appear here during the session.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(controller.activityLog.reversed())) { entry in
+                                DisclosureGroup {
+                                    Text(entry.details)
+                                        .font(.caption.monospaced())
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.leading, 6)
+                                        .padding(.vertical, 4)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 82, alignment: .leading)
+                                        Text(entry.title)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    .font(.caption)
+                                    .contentShape(Rectangle())
+                                }
+                                .padding(.vertical, 1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } label: {
+                HStack {
+                    Text("Activity").font(.headline)
+                    Spacer()
+                    Text("LIVE · session only · newest first · select an entry for details")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .frame(height: 250)
         }
     }
 
