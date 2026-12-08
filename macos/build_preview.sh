@@ -170,9 +170,18 @@ if [[ ! -x "$binary" || ! -d "$resource_bundle" ]]; then
   echo "The Swift build did not produce the app executable and resource bundle." >&2
   exit 2
 fi
-# SwiftPM emits a standalone resource bundle whose contents live directly in
-# Resources/ (the app bundle's Contents/Resources wrapper is added below).
-resource_root="$resource_bundle/Resources"
+# SwiftPM's resource bundle layout varies by toolchain. Older releases put
+# resources directly under Resources/; the current Xcode toolchain emits a
+# CFBundle-style Contents/Resources/Resources tree. Use the actual resource
+# root so bundled helper validation and signing work with either layout.
+if [[ -d "$resource_bundle/Resources" ]]; then
+  resource_root="$resource_bundle/Resources"
+elif [[ -d "$resource_bundle/Contents/Resources/Resources" ]]; then
+  resource_root="$resource_bundle/Contents/Resources/Resources"
+else
+  echo "The SwiftPM resource bundle has an unsupported layout: $resource_bundle" >&2
+  exit 2
+fi
 
 helper_resource="$resource_root/HighballHelper"
 if [[ -d "$helper_resource" ]]; then
