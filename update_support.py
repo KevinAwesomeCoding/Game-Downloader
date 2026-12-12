@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-import base64
 import hashlib
 import os
 import re
@@ -218,76 +217,71 @@ def download_verified_file(url: str, destination: str, expected_sha256: str,
 
 def windows_update_script(new_exe: str, current_exe: str, pid: int, status_file: str,
                           log_file: str | None = None) -> str:
-    """Build a deferred updater that records each stage outside the app cache."""
+    """Build a deferred PowerShell updater that records each stage."""
     if log_file is None:
         log_file = status_file + ".log"
-    target = current_exe.replace("'", "''")
-    wait_script = f"""
-$target = [System.IO.Path]::GetFullPath('{target}')
+    def ps(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    return f'''$ErrorActionPreference = 'Stop'
+$target = [System.IO.Path]::GetFullPath({ps(current_exe)})
+$package = [System.IO.Path]::GetFullPath({ps(new_exe)})
+$statusFile = {ps(status_file)}
+$logFile = {ps(log_file)}
 $updaterPid = {pid}
-$imageName = [System.IO.Path]::GetFileName($target).Replace("'", "''")
-$filter = "Name = '$imageName'"
-$deadline = [DateTime]::UtcNow.AddSeconds(120)
-while ([DateTime]::UtcNow -lt $deadline) {{
-    try {{
-        $processes = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop)
-    }} catch {{
-        exit 2
-    }}
-    $running = @($processes | Where-Object {{
-        $_.ProcessId -eq $updaterPid -or
-        (-not $_.ExecutablePath) -or
-        [String]::Equals([System.IO.Path]::GetFullPath($_.ExecutablePath), $target,
-            [StringComparison]::OrdinalIgnoreCase)
-    }})
-    if ($running.Count -eq 0) {{
-        Start-Sleep -Milliseconds 1200
-        exit 0
-    }}
-    Start-Sleep -Milliseconds 500
+$phase = 'startup'
+function Write-UpdateLog([string]$message) {{
+    $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')] $message"
+    Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8
 }}
-exit 1
-"""
-    encoded_wait_script = base64.b64encode(wait_script.encode("utf-16le")).decode("ascii")
-    return (
-        "@echo off\n"
-        "chcp 65001 >nul\n"
-        f'echo [%date% %time%] Update started. pid={pid} target="{current_exe}" package="{new_exe}" >> "{log_file}"\n'
-        'set "UPDATE_PHASE=wait-for-app-exit"\n'
-        f'powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded_wait_script} >NUL 2>&1\n'
-        'set "UPDATE_ERROR=%errorlevel%"\n'
-        'if not "%UPDATE_ERROR%"=="0" goto update_failed\n'
-        f'if not exist "{new_exe}" (set "UPDATE_ERROR=1" & goto update_failed)\n'
-        'set "UPDATE_PHASE=replace-launcher"\n'
-        'set "attempt=0"\n'
-        ':replace_update\n'
-        f'move /y "{new_exe}" "{current_exe}" >NUL\n'
-        'if not errorlevel 1 goto update_installed\n'
-        'set /a attempt+=1 >NUL\n'
-        'set "UPDATE_ERROR=1"\n'
-        'if %attempt% geq 30 goto update_failed\n'
-        'timeout /t 1 /nobreak >NUL\n'
-        'goto replace_update\n'
-        ':update_installed\n'
-        f'if not exist "{current_exe}" (set "UPDATE_ERROR=1" & goto update_failed)\n'
-        'set "UPDATE_PHASE=launch-updated-app"\n'
-        'set "PYINSTALLER_RESET_ENVIRONMENT=1"\n'
-        f'start "" "{current_exe}"\n'
-        'set "UPDATE_ERROR=%errorlevel%"\n'
-        'if not "%UPDATE_ERROR%"=="0" goto update_failed\n'
-        f'echo [%date% %time%] Updated launcher installed; restart command issued. >> "{log_file}"\n'
-        f'echo installed>"{status_file}"\n'
-        'del "%~f0"\n'
-        'exit /b 0\n'
-        ':update_failed\n'
-        f'echo [%date% %time%] Update failed during %UPDATE_PHASE% with errorlevel %UPDATE_ERROR%. >> "{log_file}"\n'
-        f'echo failed>"{status_file}"\n'
-        'set "PYINSTALLER_RESET_ENVIRONMENT=1"\n'
-        f'if exist "{current_exe}" start "" "{current_exe}"\n'
-        f'echo [%date% %time%] Previous launcher restart command issued. >> "{log_file}"\n'
-        'del "%~f0"\n'
-        'exit /b 1\n'
-    )
+try {{
+    Write-UpdateLog "Update helper started. pid=$updaterPid target=`"$target`" package=`"$package`""
+    $phase = 'wait-for-app-exit'
+    $deadline = [DateTime]::UtcNow.AddSeconds(120)
+    while ([DateTime]::UtcNow -lt $deadline) {{
+        $appRunning = $false
+        try {{ Get-Process -Id $updaterPid -ErrorAction Stop | Out-Null; $appRunning = $true }} catch {{}}
+        if (-not $appRunning) {{
+            try {{
+                $rows = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+                $appRunning = @($rows | Where-Object {{
+                    $_.ExecutablePath -and [String]::Equals($_.ExecutablePath, $target, [StringComparison]::OrdinalIgnoreCase)
+                }}).Count -gt 0
+            }} catch {{ Write-UpdateLog "Process scan failed: $($_.Exception.Message)" }}
+        }}
+        if (-not $appRunning) {{ break }}
+        Start-Sleep -Milliseconds 500
+    }}
+    if ($appRunning) {{ throw 'Timed out waiting for the running app to exit.' }}
+    Start-Sleep -Milliseconds 1200
+    if (-not (Test-Path -LiteralPath $package -PathType Leaf)) {{ throw "Downloaded update is missing: $package" }}
+    $phase = 'replace-launcher'
+    $installed = $false
+    for ($attempt = 1; $attempt -le 30; $attempt++) {{
+        try {{
+            Move-Item -LiteralPath $package -Destination $target -Force -ErrorAction Stop
+            $installed = $true
+            break
+        }} catch {{
+            if ($attempt -eq 30) {{ throw }}
+            Start-Sleep -Seconds 1
+        }}
+    }}
+    if (-not $installed -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {{ throw 'Launcher replacement did not produce the target file.' }}
+    $phase = 'launch-updated-app'
+    $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
+    Start-Process -FilePath $target -ErrorAction Stop
+    Write-UpdateLog 'Updated launcher installed and restart command issued.'
+    Set-Content -LiteralPath $statusFile -Value 'installed' -Encoding UTF8
+}} catch {{
+    Write-UpdateLog "Update failed during $phase`: $($_.Exception.Message)"
+    Set-Content -LiteralPath $statusFile -Value 'failed' -Encoding UTF8
+    if (Test-Path -LiteralPath $target -PathType Leaf) {{
+        $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
+        try {{ Start-Process -FilePath $target -ErrorAction Stop; Write-UpdateLog 'Previous launcher restart command issued.' }} catch {{ Write-UpdateLog "Previous launcher restart failed: $($_.Exception.Message)" }}
+    }}
+}}
+'''
 
 
 class UpdateNoticeState:

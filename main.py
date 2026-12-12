@@ -230,29 +230,26 @@ def _parse_version(tag: str) -> tuple:
     return semantic + extra
 
 
-def _launch_update_bat(new_exe: str, current_exe: str) -> None:
-    """Write and launch a detached .bat that waits for this process to exit,
-    atomically replaces current_exe with new_exe, relaunches, then self-deletes.
-
-    On Windows a running exe cannot be overwritten directly, so the bat polls
-    for the PID to disappear before issuing the move.
-    """
+def _launch_update_helper(new_exe: str, current_exe: str) -> None:
+    """Launch a detached PowerShell helper to replace and restart this app."""
     pid = os.getpid()
     os.makedirs(_prefs_dir(), exist_ok=True)
     status_path = os.path.join(_prefs_dir(), "update-status.txt")
     log_path = _updater_log_path()
     _ulog.info("Starting detached updater pid=%s package=%r target=%r status=%r",
                pid, new_exe, current_exe, status_path)
-    fd, bat_path = tempfile.mkstemp(suffix=".bat", prefix="gameupdate_")
+    fd, script_path = tempfile.mkstemp(suffix=".ps1", prefix="gameupdate_")
     os.close(fd)
     script = windows_update_script(new_exe, current_exe, pid, status_path, log_path)
-    with open(bat_path, "w", encoding="utf-8") as fh:
+    with open(script_path, "w", encoding="utf-8-sig") as fh:
         fh.write(script)
-    subprocess.Popen(
-        ["cmd.exe", "/c", bat_path],
+    helper = subprocess.Popen(
+        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+         "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script_path],
         creationflags=_DETACHED_PROCESS | _NO_WINDOW,
         close_fds=True,
     )
+    _ulog.info("Detached updater helper launched pid=%s script=%r", helper.pid, script_path)
 
 
 # ---------------------------------------------------------------------------
@@ -5607,7 +5604,7 @@ class UpdateDialog(QDialog):
             self._new_exe, sys.executable, launcher_path,
         )
         try:
-            _launch_update_bat(self._new_exe, launcher_path)
+            _launch_update_helper(self._new_exe, launcher_path)
         except Exception as exc:
             # Step 9 — exception during replacement.
             _ulog.exception("[9] Exception during _launch_update_bat — full traceback:")

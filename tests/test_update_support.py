@@ -1,5 +1,4 @@
 import hashlib
-import base64
 import os
 import tempfile
 import unittest
@@ -176,29 +175,27 @@ class UpdateFlowTests(unittest.TestCase):
                 download_verified_file("https://example.invalid/file", bad, "0" * 64, get=get)
             self.assertFalse(os.path.exists(bad))
 
-    def test_windows_apply_script_waits_for_all_app_processes_then_retries_swap(self):
+    def test_windows_apply_script_waits_for_app_then_retries_swap(self):
         script = windows_update_script(
             r"C:\Temp\new.exe", r"C:\Apps\GameInstaller.exe", 4242,
             r"C:\Users\User\AppData\Roaming\GameInstaller\update-status.txt",
             r"C:\Users\User\AppData\Roaming\GameInstaller\updater_debug.log",
         )
-        encoded = script.split("-EncodedCommand ", 1)[1].split()[0]
-        wait_script = base64.b64decode(encoded).decode("utf-16le")
-        self.assertIn("$updaterPid = 4242", wait_script)
-        self.assertIn("Get-CimInstance Win32_Process", wait_script)
-        self.assertIn("ExecutablePath", wait_script)
-        self.assertIn("AddSeconds(120)", wait_script)
-        self.assertIn('move /y "C:\\Temp\\new.exe" "C:\\Apps\\GameInstaller.exe"', script)
-        self.assertIn(":replace_update", script)
-        self.assertIn("if %attempt% geq 30 goto update_failed", script)
-        self.assertIn("timeout /t 1 /nobreak", script)
-        self.assertIn('start "" "C:\\Apps\\GameInstaller.exe"', script)
-        self.assertIn('echo installed>"C:\\Users\\User\\AppData\\Roaming\\GameInstaller\\update-status.txt"', script)
-        self.assertIn('echo failed>"C:\\Users\\User\\AppData\\Roaming\\GameInstaller\\update-status.txt"', script)
-        self.assertIn('Update started. pid=4242 target="C:\\Apps\\GameInstaller.exe"', script)
-        self.assertIn('Update failed during %UPDATE_PHASE% with errorlevel %UPDATE_ERROR%.', script)
-        self.assertIn('Updated launcher installed; restart command issued.', script)
-        self.assertIn('"C:\\Users\\User\\AppData\\Roaming\\GameInstaller\\updater_debug.log"', script)
+        self.assertIn("$updaterPid = 4242", script)
+        self.assertIn("Get-Process -Id $updaterPid", script)
+        self.assertIn("Get-CimInstance Win32_Process", script)
+        self.assertIn("ExecutablePath", script)
+        self.assertIn("AddSeconds(120)", script)
+        self.assertIn("Move-Item -LiteralPath $package -Destination $target -Force", script)
+        self.assertIn("$attempt -le 30", script)
+        self.assertIn("Start-Sleep -Seconds 1", script)
+        self.assertIn("Start-Process -FilePath $target", script)
+        self.assertIn("Set-Content -LiteralPath $statusFile -Value 'installed'", script)
+        self.assertIn("Set-Content -LiteralPath $statusFile -Value 'failed'", script)
+        self.assertIn('Update helper started. pid=$updaterPid target=`"$target`"', script)
+        self.assertIn('Update failed during $phase`:', script)
+        self.assertIn('Updated launcher installed and restart command issued.', script)
+        self.assertIn("C:\\Users\\User\\AppData\\Roaming\\GameInstaller\\updater_debug.log", script)
 
     def test_windows_apply_script_defaults_failure_log_beside_status(self):
         script = windows_update_script(
