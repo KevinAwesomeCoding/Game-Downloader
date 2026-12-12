@@ -4,10 +4,25 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from gdk_support import find_gdk_helper, gdk_package_identity, registered_gdk_app, run_gdk_helper
+from gdk_support import (find_gdk_helper, gdk_package_identity, registered_gdk_app,
+                         run_gdk_helper, dungeons_installed_version, dungeons_update_available)
 
 
 class GdkIdentificationTests(unittest.TestCase):
+    def test_dungeons_version_requires_expected_identity_and_valid_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / 'appxmanifest.xml'
+            manifest.write_text('<Package xmlns="urn:test"><Identity Name="Microsoft.MinecraftDungeons2" Version="1.1.3.0"/></Package>')
+            self.assertEqual(dungeons_installed_version(tmp), '1.1.3.0')
+            self.assertEqual(dungeons_update_available(tmp, '1.2.2.0'), '1.1.3.0')
+            self.assertIsNone(dungeons_update_available(tmp, '1.1.3.0'))
+            self.assertIsNone(dungeons_update_available(tmp, '1.0.0.0'))
+            self.assertIsNone(dungeons_update_available(tmp, 'unknown'))
+            manifest.write_text('<Package><Identity Name="Other.Game" Version="1.1.3.0"/></Package>')
+            self.assertIsNone(dungeons_installed_version(tmp))
+            manifest.write_text('<Package><Identity Name="Microsoft.MinecraftDungeons2" Version="broken"/></Package>')
+            self.assertIsNone(dungeons_installed_version(tmp))
+
     def test_helper_next_to_executable_takes_precedence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -56,6 +56,34 @@ def gdk_package_identity(game_dir):
     return None
 
 
+def dungeons_installed_version(game_dir):
+    """Read the version only from the expected game's GDK manifest."""
+    manifest = Path(game_dir) / 'appxmanifest.xml'
+    try:
+        root = ET.parse(manifest).getroot()
+        for item in root:
+            if item.tag.rsplit('}', 1)[-1] == 'Identity':
+                if item.get('Name', '').casefold() != 'microsoft.minecraftdungeons2':
+                    return None
+                version = item.get('Version', '').strip()
+                parts = version.split('.')
+                if len(parts) == 4 and all(p.isascii() and p.isdecimal() for p in parts):
+                    return version
+                return None
+    except (OSError, ET.ParseError):
+        pass
+    return None
+
+
+def dungeons_update_available(game_dir, catalog_version):
+    """Return the installed version only when a known catalog version is newer."""
+    current = dungeons_installed_version(game_dir)
+    target = str(catalog_version or '').split('.')
+    if not current or len(target) != 4 or not all(p.isascii() and p.isdecimal() for p in target):
+        return None
+    return current if tuple(map(int, current.split('.'))) < tuple(map(int, target)) else None
+
+
 def run_gdk_helper(helper):
     """Run a recognized helper's registration choices with temporary elevation."""
     helper = Path(helper).resolve()
