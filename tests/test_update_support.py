@@ -202,7 +202,7 @@ class UpdateFlowTests(unittest.TestCase):
             r"C:\Temp\new.exe", r"C:\Apps\GameInstaller.exe", 4242,
             r"C:\Users\User\AppData\Roaming\GameInstaller\update-status.txt",
         )
-        self.assertIn('"C:\\Users\\User\\AppData\\Roaming\\GameInstaller\\update-status.txt.log"', script)
+        self.assertIn("'C:\\Users\\User\\AppData\\Roaming\\GameInstaller\\update-status.txt.log'", script)
 
 
 class LibrarySearchTests(unittest.TestCase):
