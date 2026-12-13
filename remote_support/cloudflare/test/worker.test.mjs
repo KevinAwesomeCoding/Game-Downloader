@@ -88,8 +88,8 @@ async function pairDevice(gameId = "puzzle", gameName = "Puzzle Game", platform 
   return { pairing, claimed, device, token };
 }
 
-async function pairAssistance(gameId = "auto", gameName = "Auto Game", grants = { screen: true, commands: true, repair: true, control: true }) {
-  const pairing = await post("/v1/device/pairing", { game_id: gameId, game_name: gameName, session_mode: "assistance" });
+async function pairAssistance(gameId = "auto", gameName = "Auto Game", grants = { screen: true, commands: true, repair: true, control: true }, platform = "Windows") {
+  const pairing = await post("/v1/device/pairing", { game_id: gameId, game_name: gameName, session_mode: "assistance", platform });
   const pending = new DeviceClient(pairing.pairing_code);
   await tool("pair_device", { pairing_code: pairing.pairing_code }, accessToken(ownerSubject, "game-support:remote-assist"));
   const event = (await pending.poll()).event;
@@ -481,6 +481,22 @@ test("unapproved assistance capabilities remain unavailable", async () => {
   await tool("pause_remote_control", { device_id: pairing.device_id }, assistanceToken);
   assert.equal((await device.pause(false)).status, "active", "owner can resume a session even without input-control permission");
   await post("/v1/device/end", { device_token: device.deviceToken });
+});
+
+test("macOS Accessibility validates identity and short-lived element references against the client schema", async () => {
+  const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
+  const { pairing, device } = await pairAssistance("ax-validation", "AX Validation", { control: true }, "macOS");
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "other" }, assistanceToken), /action is not supported/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "observe", bundle_id: "com..bad", process_id: 5 }, assistanceToken), /bundle ID is invalid/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "observe", bundle_id: "com.example.app", process_id: 0 }, assistanceToken), /process ID is invalid/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "press", bundle_id: "com.example.app", process_id: 5, snapshot_id: "x".repeat(65), element_id: "w0.1" }, assistanceToken), /element reference is invalid/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "press", bundle_id: "com.example.app", process_id: 5, snapshot_id: "snapshot", element_id: "w0.bad" }, assistanceToken), /element reference is invalid/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "set_value", bundle_id: "com.example.app", process_id: 5, snapshot_id: "snapshot", element_id: "w0.1", value: "x".repeat(1001) }, assistanceToken), /value is invalid/);
+  await device.end();
+
+  const { pairing: unknownPlatform, device: unknownDevice } = await pairAssistance("ax-unknown", "AX Unknown", { control: true }, "unknown");
+  await assert.rejects(() => tool("remote_accessibility", { device_id: unknownPlatform.device_id, action: "list_apps" }, assistanceToken), /only for macOS sessions/);
+  await unknownDevice.end();
 });
 
 test("device pause revokes an already-approved action before it can publish output", async () => {

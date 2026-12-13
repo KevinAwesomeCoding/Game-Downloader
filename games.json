@@ -3866,5 +3866,67 @@
       "reasoning": "The official game has a native Mac version, but this Windows archive and its compatibility layer have not been tested on Mac.",
       "confidence": "Low"
     }
+  },
+  {
+    "id": "shred-a-billion",
+    "steamAppId": "5472080",
+    "name": "SHRED A BILLION",
+    "source": "https://online-fix.me/games/simulator/18318-shred-a-billion-po-seti.html",
+    "description": "A first-person incremental game about shredding a mountain of money, solo or in online co-op.",
+    "version": "1.0.26",
+    "size": "0.24 GB download",
+    "players": "Up to 2 players online co-op",
+    "thumbnail": "https://cdn.cloudflare.steamstatic.com/steam/apps/5472080/header.jpg",
+    "zipUrl": "https://gofile.io/d/llthuoT4",
+    "zipBackupUrl": "https://filekeeper.net/el19dfgg6037/SHRED.A.BILLION.v1.0.26-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/3oQBFOYq",
+    "fixBackupUrl": "https://filekeeper.net/z3kdpz14htlo/SHREDABILLION_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "64-bit Windows 11",
+      "cpu": "Intel Core i7-4790K or AMD Ryzen 5 1500X",
+      "ram": "8 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 980 Ti 6GB or AMD Radeon RX 6500 XT",
+      "directx": "Version 11",
+      "storage": "1 GB available space"
+    },
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "Steam lists no macOS version; this Windows-only build has not been tested on Mac.",
+      "confidence": "Low"
+    },
+    "requirementsPlatform": "Windows",
+    "cardColor": "#3fae6b"
+  },
+  {
+    "id": "how-they-built-the-pyramids",
+    "steamAppId": "5458210",
+    "name": "How They Built the Pyramids",
+    "source": "https://online-fix.me/games/simulator/18319-how-they-built-the-pyramids-online.html",
+    "description": "A chaotic online co-op building game for 1-8 players: make bricks and raise a giant pyramid together.",
+    "version": "0.44.0",
+    "size": "0.60 GB download",
+    "players": "1-8 players online co-op",
+    "thumbnail": "https://cdn.cloudflare.steamstatic.com/steam/apps/5458210/header.jpg",
+    "zipUrl": "https://gofile.io/d/Ni4kO1E5",
+    "zipBackupUrl": "https://filekeeper.net/yolfcau2ncf9/How.They.Built.the.Pyramids.v0.44.0-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/QXV1WIpB",
+    "fixBackupUrl": "https://filekeeper.net/r1zqx86tu3wv/HowTheyBuiltthePyramids_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "64-bit Windows 10",
+      "cpu": "Intel Core i3 3.0 GHz or Ryzen 3xxx",
+      "ram": "4 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 960",
+      "directx": "Not specified",
+      "storage": "2 GB available space"
+    },
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "Steam lists no macOS version; this Windows-only build has not been tested on Mac.",
+      "confidence": "Low"
+    },
+    "requirementsPlatform": "Windows",
+    "cardColor": "#c9a227"
   }
 ]

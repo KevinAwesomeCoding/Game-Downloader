@@ -8,10 +8,10 @@ struct MacRemoteSupportWindow: View {
     @ObservedObject private var controller: MacRemoteSupportController
     @State private var selectedMode: MacSupportMode = .assistance
     @State private var selectedTargetID = MacSupportTarget.thisMac.id
-    @State private var allowScreen = false
-    @State private var allowDiagnostics = false
-    @State private var allowShell = false
-    @State private var allowInput = false
+    @State private var allowScreen = true
+    @State private var allowDiagnostics = true
+    @State private var allowShell = true
+    @State private var allowInput = true
     @State private var permissionPreflightRequest: MacSupportPreflightRequest?
     @State private var showPairingConsent = false
     @State private var showReportConsent = false

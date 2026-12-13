@@ -197,6 +197,36 @@ class RemoteSupportRelayTests(unittest.TestCase):
         self.assertEqual(self.supporter.supporter_end_assistance(pairing["device_id"])["status"], "ended")
         self.assertEqual(self.supporter.supporter_list_devices(), [])
 
+    def test_mac_accessibility_rejects_malformed_references_values_and_unknown_platform(self):
+        game = type("Game", (), {"id": "mac-ax-validation", "name": "Mac AX Validation"})()
+        pairing = self.device.start_pairing(game, session_mode="assistance", platform="macOS")
+        self.supporter.supporter_pair(pairing["pairing_code"])
+        pair_event = self.device.poll_device(pairing_code=pairing["pairing_code"])["event"]
+        token = secrets.token_urlsafe(32)
+        self.device.decide_pairing(pairing["pairing_code"], pair_event["request_id"], True, token,
+                                   grants={"control": True})
+        with self.assertRaisesRegex(RuntimeError, "App bundle ID is invalid"):
+            self.supporter.supporter_accessibility(pairing["device_id"], "observe", bundle_id="com..bad", process_id=5)
+        with self.assertRaisesRegex(RuntimeError, "App process ID is invalid"):
+            self.supporter.supporter_accessibility(pairing["device_id"], "observe", bundle_id="com.example.app", process_id=0)
+        with self.assertRaisesRegex(RuntimeError, "element reference is invalid"):
+            self.supporter.supporter_accessibility(pairing["device_id"], "press", bundle_id="com.example.app", process_id=5,
+                                                  snapshot_id="snapshot", element_id="w0.bad")
+        with self.assertRaisesRegex(RuntimeError, "value is invalid"):
+            self.supporter.supporter_accessibility(pairing["device_id"], "set_value", bundle_id="com.example.app", process_id=5,
+                                                  snapshot_id="snapshot", element_id="w0.1", value="x" * 1001)
+        self.device.end_device_session(token)
+
+        unknown = self.device.start_pairing(game, session_mode="assistance", platform="Linux")
+        self.supporter.supporter_pair(unknown["pairing_code"])
+        event = self.device.poll_device(pairing_code=unknown["pairing_code"])["event"]
+        token = secrets.token_urlsafe(32)
+        self.device.decide_pairing(unknown["pairing_code"], event["request_id"], True, token,
+                                   grants={"control": True})
+        with self.assertRaisesRegex(RuntimeError, "only for macOS sessions"):
+            self.supporter.supporter_accessibility(unknown["device_id"], "list_apps")
+        self.device.end_device_session(token)
+
     def _start_relay(self, state):
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
         thread = threading.Thread(target=server.serve_forever, daemon=True)

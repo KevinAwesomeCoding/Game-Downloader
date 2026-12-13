@@ -170,10 +170,10 @@ export class SupportBroker {
     return json({
       resource,
       authorization_servers: [this.env.OAUTH_ISSUER],
-      // This endpoint is also consumed by OpenCode, whose OAuth client requests
-      // all advertised scopes. Advertise diagnostics only; remote assistance
-      // remains a separately granted scope for clients that request it directly.
-      scopes_supported: ["game-support:diagnostics"],
+      // OpenCode's OAuth client only requests scopes advertised here, so both
+      // must be advertised for it to obtain remote assist. Actual remote control
+      // still requires the device owner to approve pairing and enable capabilities.
+      scopes_supported: ["game-support:diagnostics", "game-support:remote-assist"],
       resource_documentation: this.env.MCP_RESOURCE_DOCUMENTATION || resource,
     });
   }
