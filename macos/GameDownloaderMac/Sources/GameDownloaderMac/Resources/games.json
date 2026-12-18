@@ -3866,5 +3866,147 @@
       "reasoning": "The official game has a native Mac version, but this Windows archive and its compatibility layer have not been tested on Mac.",
       "confidence": "Low"
     }
+  },
+  {
+    "id": "shred-a-billion",
+    "steamAppId": "5472080",
+    "name": "SHRED A BILLION",
+    "source": "https://online-fix.me/games/simulator/18318-shred-a-billion-po-seti.html",
+    "description": "A first-person incremental game about shredding a mountain of money, solo or in online co-op.",
+    "version": "1.0.26",
+    "size": "0.24 GB download",
+    "players": "Solo or up to 4 players online co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5472080/4584864fda356b4d391b69cc2c0ea73bc286db3d/header.jpg?t=1797456910",
+    "zipUrl": "https://gofile.io/d/llthuoT4",
+    "zipBackupUrl": "https://filekeeper.net/el19dfgg6037/SHRED.A.BILLION.v1.0.26-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/3oQBFOYq",
+    "fixBackupUrl": "https://filekeeper.net/z3kdpz14htlo/SHREDABILLION_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "64-bit Windows 11",
+      "cpu": "Intel Core i7-4790K or AMD Ryzen 5 1500X",
+      "ram": "8 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 980 Ti 6GB or AMD Radeon RX 6500 XT",
+      "directx": "Version 11",
+      "storage": "1 GB available space"
+    },
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "Steam lists no macOS version; this Windows-only build has not been tested on Mac.",
+      "confidence": "Low"
+    },
+    "requirementsPlatform": "Windows",
+    "cardColor": "#3fae6b"
+  },
+  {
+    "id": "how-they-built-the-pyramids",
+    "steamAppId": "5458210",
+    "name": "How They Built the Pyramids",
+    "source": "https://online-fix.me/games/simulator/18319-how-they-built-the-pyramids-online.html",
+    "description": "A chaotic online co-op building game for 1-8 players: make bricks and raise a giant pyramid together.",
+    "version": "0.44.0",
+    "size": "0.60 GB download",
+    "players": "1-8 players online co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5458210/599d916ffb86b5b08f77205dff6b762d4a9ed836/header.jpg?t=1796980171",
+    "zipUrl": "https://gofile.io/d/Ni4kO1E5",
+    "zipBackupUrl": "https://filekeeper.net/yolfcau2ncf9/How.They.Built.the.Pyramids.v0.44.0-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/QXV1WIpB",
+    "fixBackupUrl": "https://filekeeper.net/r1zqx86tu3wv/HowTheyBuiltthePyramids_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "64-bit Windows 10",
+      "cpu": "Intel Core i3 3.0 GHz or Ryzen 3xxx",
+      "ram": "4 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 960",
+      "directx": "Not specified",
+      "storage": "2 GB available space"
+    },
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "Steam lists no macOS version; this Windows-only build has not been tested on Mac.",
+      "confidence": "Low"
+    },
+    "requirementsPlatform": "Windows",
+    "cardColor": "#c9a227"
+  },
+  {
+    "id": "meltdown-crew",
+    "steamAppId": "4824220",
+    "name": "Meltdown Crew",
+    "source": "https://online-fix.me/games/simulator/18320-meltdown-crew-po-seti.html",
+    "description": "Operate a nuclear reactor, repair failing systems, and prevent a meltdown with your crew.",
+    "version": "192",
+    "size": "1 GB available space",
+    "players": "Solo or up to 6 players online co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/4824220/be20def0e7a94da0b6b512ed76841153554de996/header.jpg?t=1797351055",
+    "zipUrl": "https://gofile.io/d/k5ahBu2E",
+    "zipBackupUrl": "https://filekeeper.net/erlp2zgm0gqa/Meltdown.Crew.v192-OFME.rar",
+    "fixZipUrl": "https://gofile.io/d/6ykBi3Et",
+    "fixBackupUrl": "https://filekeeper.net/k5hinzj812h8/MeltdownCrew_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "Windows 10 or 11 (64-bit)",
+      "cpu": "Intel Core i3-4130 / AMD FX-6300 or equivalent",
+      "ram": "8 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 750 Ti / AMD Radeon R7 260X or equivalent",
+      "directx": "Version 11",
+      "storage": "1 GB available space"
+    },
+    "requirementsPlatform": "Windows",
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "Steam lists no macOS version; this Windows build has not been tested on Mac.",
+      "confidence": "Low"
+    },
+    "cardColor": "#d99e16"
+  },
+  {
+    "id": "guns-of-eschaton",
+    "steamAppId": "3734220",
+    "name": "Guns of Eschaton",
+    "source": "https://online-fix.me/games/adventures/18321-guns-of-eschaton-po-seti.html",
+    "description": "Fight through an apocalyptic Western in a soulslike first-person shooter, alone or in online co-op.",
+    "version": "108718",
+    "size": "45 GB available space",
+    "players": "Single-player or online co-op",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3734220/d1506ed1c83ae8b6df13c5ea86f68f6a5ec04b2f/header.jpg?t=1797251678",
+    "zipUrl": [
+      "https://gofile.io/d/4TsAdxql",
+      "https://gofile.io/d/pcKFyXrc",
+      "https://gofile.io/d/d2luXwCJ",
+      "https://gofile.io/d/424rD1v2",
+      "https://gofile.io/d/Hkq7zd96",
+      "https://gofile.io/d/4VDQTm6d",
+      "https://gofile.io/d/Tz6GwSof",
+      "https://gofile.io/d/zcyz2b2A"
+    ],
+    "zipBackupUrl": [
+      "https://filekeeper.net/tlxl8bchm6sh/Guns.of.Eschaton.v108718-OFME.part01.rar",
+      "https://filekeeper.net/120an60tsx1d/Guns.of.Eschaton.v108718-OFME.part02.rar",
+      "https://filekeeper.net/t9xexrs87tl2/Guns.of.Eschaton.v108718-OFME.part03.rar",
+      "https://filekeeper.net/52gz52s3ew30/Guns.of.Eschaton.v108718-OFME.part04.rar",
+      "https://filekeeper.net/5e4psoguousg/Guns.of.Eschaton.v108718-OFME.part05.rar",
+      "https://filekeeper.net/zl450s9wio42/Guns.of.Eschaton.v108718-OFME.part06.rar",
+      "https://filekeeper.net/pdvlcliktsl6/Guns.of.Eschaton.v108718-OFME.part07.rar",
+      "https://filekeeper.net/fvb4zr9ecwbu/Guns.of.Eschaton.v108718-OFME.part08.rar"
+    ],
+    "fixZipUrl": "https://gofile.io/d/XguDwKah",
+    "fixBackupUrl": "https://filekeeper.net/yh0q4ivetqmo/GunsOfEschaton_Fix_Repair_Steam_Generic.rar",
+    "requirements": {
+      "os": "64-bit Windows 10 or above",
+      "cpu": "Intel Core i5-8600K or AMD Ryzen 5 2600X",
+      "ram": "16 GB RAM",
+      "gpu": "NVIDIA GeForce GTX 1070 8GB or AMD Radeon RX Vega 56",
+      "directx": "Version 12",
+      "storage": "45 GB available space; SSD required"
+    },
+    "requirementsPlatform": "Windows",
+    "macCompatibility": {
+      "tier": "Unverified",
+      "riskLevel": "Standard",
+      "reasoning": "Steam lists no macOS version; this Windows build has not been tested on Mac.",
+      "confidence": "Low"
+    },
+    "cardColor": "#9b6137"
   }
 ]
