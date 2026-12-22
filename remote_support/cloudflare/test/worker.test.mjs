@@ -221,7 +221,7 @@ test("OAuth auth, resource challenge, and owner isolation reject unauthorized su
   await assert.rejects(() => post("/v1/device/poll", { pairing_code: "bad-pairing-code-123456" }), { status: 401 });
 });
 
-test("OAuth accepts URL audience with a trailing slash and advertises diagnostics only", async () => {
+test("OAuth accepts URL audience with a trailing slash and advertises supported scopes", async () => {
   const slashAudienceToken = await accessToken(ownerSubject, "game-support:diagnostics", `${env.OAUTH_AUDIENCE}/`);
   const response = await post("/mcp", { jsonrpc: "2.0", id: 5, method: "tools/list" }, slashAudienceToken);
   assert.equal(response.result.tools.some((item) => item.name === "request_diagnostics"), true);
@@ -231,7 +231,7 @@ test("OAuth accepts URL audience with a trailing slash and advertises diagnostic
   const metadata = await fetch(`${origin}/.well-known/oauth-protected-resource`);
   assert.equal(metadata.status, 200);
   const data = await metadata.json();
-  assert.deepEqual(data.scopes_supported, ["game-support:diagnostics"]);
+  assert.deepEqual(data.scopes_supported, ["game-support:diagnostics", "game-support:remote-assist"]);
 });
 
 test("pairing and diagnostics request rate limits return 429", async () => {
