@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import http.client
 import socket
+import ssl
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -19,6 +20,22 @@ class RelayHTTPError(RuntimeError):
 
 class RelayConnectionError(RuntimeError):
     """A transient transport failure; callers may retry the same operation."""
+
+
+def connection_message(exc):
+    """Describe transport failures without exposing URLs or credentials."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "TLS certificate verification failed. Check Windows date, time and trusted certificates."
+    if isinstance(reason, ssl.SSLError):
+        return "TLS handshake failed. Check your network or HTTPS proxy."
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "The support relay connection timed out."
+    if isinstance(reason, socket.gaierror):
+        return "DNS could not resolve the support relay."
+    if isinstance(reason, OSError):
+        return f"Could not reach the support relay ({type(reason).__name__}, code {reason.errno or 'unknown'})."
+    return "Could not reach the support relay. Check your network or proxy settings."
 
 
 class RelayClient:
@@ -61,7 +78,7 @@ class RelayClient:
                 message = "Relay request failed"
             raise RelayHTTPError(exc.code, message) from exc
         except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, ConnectionError) as exc:
-            raise RelayConnectionError("Could not reach the support relay") from exc
+            raise RelayConnectionError(connection_message(exc)) from exc
 
     def start_pairing(self, game, session_mode="diagnostics", platform="Windows"):
         if game is None:
