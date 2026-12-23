@@ -4043,5 +4043,42 @@
       "confidence": "High"
     },
     "cardColor": "#3b9de6"
+  },
+  {
+    "id": "clone-drone-in-the-danger-zone",
+    "steamAppId": "597170",
+    "name": "Clone Drone in the Danger Zone",
+    "source": "https://online-fix.me/games/shooter/17406-clone-drone-in-the-danger-zone-po-seti.html",
+    "description": "Fight robot gladiators in a voxel arena, solo or online. This Windows package requires Microsoft Store, Xbox Gaming Services, and separate GDK registration.",
+    "version": "1.9.0.114",
+    "size": "1 GB available space",
+    "players": "Single-player, online co-op up to 5, or online multiplayer up to 16",
+    "thumbnail": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/597170/header.jpg?t=1784069375",
+    "zipUrl": "https://gofile.io/d/37VHjy",
+    "zipBackupUrl": "",
+    "fixZipUrl": "https://gofile.io/d/UgL8yR",
+    "fixBackupUrl": "",
+    "requirements": {
+      "os": "Windows 10 version 1909 or later (64-bit; GDK package)",
+      "cpu": "Modern quad-core (AMD FX-Series or newer, Intel Core i5 or faster)",
+      "ram": "2 GB RAM",
+      "gpu": "AMD Radeon HD 5770 or faster, NVIDIA GeForce GT 640 or faster",
+      "storage": "1 GB available space"
+    },
+    "requirementsPlatform": "Windows",
+    "macRequirements": {
+      "os": "OS X / macOS 10.8 or later",
+      "cpu": "3rd generation Intel Core i5 or newer",
+      "ram": "2 GB RAM",
+      "gpu": "Dedicated Radeon or GeForce graphics",
+      "storage": "1 GB available space"
+    },
+    "macCompatibility": {
+      "tier": "Native",
+      "riskLevel": "Standard",
+      "reasoning": "Steam lists a native macOS version, but this Windows GDK package and its Xbox services have not been tested on Mac.",
+      "confidence": "High"
+    },
+    "cardColor": "#cf3e2e"
   }
 ]
