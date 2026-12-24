@@ -229,10 +229,14 @@ $package = [System.IO.Path]::GetFullPath({ps(new_exe)})
 $statusFile = {ps(status_file)}
 $logFile = {ps(log_file)}
 $updaterPid = {pid}
+$targetDirectory = [System.IO.Path]::GetDirectoryName($target)
+$stage = Join-Path $targetDirectory ('.' + [System.IO.Path]::GetFileName($target) + '.update-' + $updaterPid)
+$backup = $target + '.previous-' + $updaterPid
 $phase = 'startup'
 function Write-UpdateLog([string]$message) {{
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')] $message"
-    Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8
+    try {{ Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8 }}
+    catch {{ Write-Output "$line (could not append updater log: $($_.Exception.Message))" }}
 }}
 try {{
     Write-UpdateLog "Update helper started. pid=$updaterPid target=`"$target`" package=`"$package`""
@@ -255,31 +259,51 @@ try {{
     if ($appRunning) {{ throw 'Timed out waiting for the running app to exit.' }}
     Start-Sleep -Milliseconds 1200
     if (-not (Test-Path -LiteralPath $package -PathType Leaf)) {{ throw "Downloaded update is missing: $package" }}
+    $phase = 'stage-update-on-launcher-drive'
+    $packageHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256 -ErrorAction Stop).Hash
+    Copy-Item -LiteralPath $package -Destination $stage -Force -ErrorAction Stop
+    $stageHash = (Get-FileHash -LiteralPath $stage -Algorithm SHA256 -ErrorAction Stop).Hash
+    if (-not [String]::Equals($packageHash, $stageHash, [StringComparison]::OrdinalIgnoreCase)) {{ throw 'The staged update copy failed SHA-256 verification.' }}
     $phase = 'replace-launcher'
-    $installed = $false
-    for ($attempt = 1; $attempt -le 30; $attempt++) {{
+    if (Test-Path -LiteralPath $target -PathType Leaf) {{
         try {{
-            Move-Item -LiteralPath $package -Destination $target -Force -ErrorAction Stop
-            $installed = $true
-            break
+            [System.IO.File]::Replace($stage, $target, $backup, $true)
         }} catch {{
-            if ($attempt -eq 30) {{ throw }}
-            Start-Sleep -Seconds 1
+            Write-UpdateLog "Atomic launcher replacement unavailable; using same-drive rename: $($_.Exception.Message)"
+            if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force }}
+            Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop
+            try {{ Move-Item -LiteralPath $stage -Destination $target -Force -ErrorAction Stop }}
+            catch {{ Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue; throw }}
         }}
+    }} else {{
+        [System.IO.File]::Move($stage, $target)
     }}
-    if (-not $installed -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {{ throw 'Launcher replacement did not produce the target file.' }}
+    $installedHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash
+    if (-not [String]::Equals($packageHash, $installedHash, [StringComparison]::OrdinalIgnoreCase)) {{ throw 'The installed launcher failed SHA-256 verification.' }}
     $phase = 'launch-updated-app'
+    Set-Content -LiteralPath $statusFile -Value 'installed' -Encoding UTF8 -ErrorAction Stop
     $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
     Start-Process -FilePath $target -ErrorAction Stop
     Write-UpdateLog 'Updated launcher installed and restart command issued.'
-    Set-Content -LiteralPath $statusFile -Value 'installed' -Encoding UTF8
+    if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }}
+    if (Test-Path -LiteralPath $package) {{ Remove-Item -LiteralPath $package -Force -ErrorAction Stop }}
 }} catch {{
     Write-UpdateLog "Update failed during $phase`: $($_.Exception.Message)"
-    Set-Content -LiteralPath $statusFile -Value 'failed' -Encoding UTF8
+    if (Test-Path -LiteralPath $backup) {{
+        try {{
+            if (Test-Path -LiteralPath $target) {{ Remove-Item -LiteralPath $target -Force -ErrorAction Stop }}
+            Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction Stop
+            Write-UpdateLog 'Restored the previous launcher after the failed update.'
+        }} catch {{ Write-UpdateLog "Previous launcher restore failed: $($_.Exception.Message)" }}
+    }}
+    try {{ Set-Content -LiteralPath $statusFile -Value 'failed' -Encoding UTF8 -ErrorAction Stop }}
+    catch {{ Write-UpdateLog "Could not write update status: $($_.Exception.Message)" }}
     if (Test-Path -LiteralPath $target -PathType Leaf) {{
         $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
         try {{ Start-Process -FilePath $target -ErrorAction Stop; Write-UpdateLog 'Previous launcher restart command issued.' }} catch {{ Write-UpdateLog "Previous launcher restart failed: $($_.Exception.Message)" }}
     }}
+    if (Test-Path -LiteralPath $package) {{ Remove-Item -LiteralPath $package -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $stage) {{ Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }}
 }}
 '''
 

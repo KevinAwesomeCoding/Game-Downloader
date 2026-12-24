@@ -243,12 +243,17 @@ def _launch_update_helper(new_exe: str, current_exe: str) -> None:
     script = windows_update_script(new_exe, current_exe, pid, status_path, log_path)
     with open(script_path, "w", encoding="utf-8-sig") as fh:
         fh.write(script)
-    helper = subprocess.Popen(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
-         "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script_path],
-        creationflags=_DETACHED_PROCESS | _NO_WINDOW,
-        close_fds=True,
-    )
+    # Capture PowerShell parser/startup errors as well as the helper's own
+    # stage log. A detached helper must not fail invisibly after this app quits.
+    with open(log_path, "a", encoding="utf-8") as helper_log:
+        helper = subprocess.Popen(
+            ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+             "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script_path],
+            creationflags=_DETACHED_PROCESS | _NO_WINDOW,
+            close_fds=True,
+            stdout=helper_log,
+            stderr=subprocess.STDOUT,
+        )
     _ulog.info("Detached updater helper launched pid=%s script=%r", helper.pid, script_path)
 
 
