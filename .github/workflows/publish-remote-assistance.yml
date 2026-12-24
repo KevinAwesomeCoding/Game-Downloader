@@ -1,0 +1,37 @@
+name: Upload verified Windows release packages
+on:
+  push:
+    branches: [codex/publish-remote-assistance-verified]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify successful Windows build and source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/51665061660" --jq .head_sha)
+          test "$sha" = '2f211ff085130172d93371ecb143cb7914651293'
+          result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/51665061660/jobs" --jq '.jobs[] | select(.name == "build_windows") | [.status,.conclusion] | join(" ")')
+          test "$result" = 'completed success'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51665061660
+          name: windows-release-files
+          path: release-assets
+      - name: Verify expected files
+        run: |
+          test -s release-assets/GameInstaller-windows-x64.exe
+          test -s release-assets/GameInstaller.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.4-20261224-167
+          target_commitish: 2f211ff085130172d93371ecb143cb7914651293
+          name: Game Installer v1.4-20261224-167
+          draft: true
+          prerelease: false
+          files: release-assets/*
