@@ -79,6 +79,21 @@ struct Game: Codable, Identifiable, Hashable {
         return try? JSONDecoder().decode(Game.self, from: data)
     }
 
+    func amongUsNormalGame(_ version: AmongUsVersion) -> Game? {
+        guard id == "among-us", !version.version.isEmpty,
+              version.version.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil,
+              let encoded = try? JSONEncoder().encode(self),
+              var raw = (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any] else { return nil }
+        raw["id"] = "among-us--normal--" + version.version
+        raw["name"] = "Among Us (Normal \(version.version))"
+        raw["version"] = version.version
+        raw["zipUrl"] = version.url
+        raw["macCompatibility"] = ["tier": "Unverified", "confidence": "Low", "reasoning": "This version has not been tested on Mac."]
+        for key in ["size", "morePlayers", "zipBackupUrl", "updateZipUrl", "updateZipBackupUrl", "fixZipUrl", "fixBackupUrl"] { raw.removeValue(forKey: key) }
+        guard let data = try? JSONSerialization.data(withJSONObject: raw) else { return nil }
+        return try? JSONDecoder().decode(Game.self, from: data)
+    }
+
     var downloadSizeInBytes: Int64? {
         guard let size else { return nil }
         let pattern = #"^\s*(\d+(?:\.\d+)?)\s*(MB|GB|TB)\s*$"#

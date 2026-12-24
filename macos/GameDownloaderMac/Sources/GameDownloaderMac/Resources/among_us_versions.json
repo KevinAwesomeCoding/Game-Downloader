@@ -1,0 +1,80 @@
+{
+  "latest_version_url": "https://raw.githubusercontent.com/jogamerforgames2021/BootstrapperTEST/main/Version.txt",
+  "repositories": [
+    "RBLXShadowScripts/AULStorageUnit",
+    "jogamerforgames2021/AmongUsLauncherNew"
+  ],
+  "last_known_latest": "19.1s",
+  "versions": [
+    {
+      "version": "19s",
+      "url": "https://github.com/RBLXShadowScripts/AULStorageUnit/releases/download/19s/app.zip",
+      "size": 618715647
+    },
+    {
+      "version": "19.1s",
+      "url": "https://github.com/RBLXShadowScripts/AULStorageUnit/releases/download/19.1s/app.zip",
+      "size": 618715647
+    },
+    {
+      "version": "19I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/19I/app.zip",
+      "size": 571394030
+    },
+    {
+      "version": "18I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/18I/app.zip",
+      "size": 564198972
+    },
+    {
+      "version": "17.4I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/17.4I/app.zip",
+      "size": 562845258
+    },
+    {
+      "version": "17.3I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/17.3I/app.zip",
+      "size": 528029886
+    },
+    {
+      "version": "17.2.2I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/17.2.2I/app.zip",
+      "size": 526238173
+    },
+    {
+      "version": "17.2.1I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/17.2.1I/app.zip",
+      "size": 545078250
+    },
+    {
+      "version": "17.1.0I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/17.1.0I/app.zip",
+      "size": 541620413
+    },
+    {
+      "version": "17.0.1I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/17.0.1I/app.zip",
+      "size": 523349858
+    },
+    {
+      "version": "17.0.0I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/17.0.0I/app.zip",
+      "size": 542189024
+    },
+    {
+      "version": "16.0.2I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/16.0.2I/app.zip",
+      "size": 449047930
+    },
+    {
+      "version": "16.1.0I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/16.1.0I/app.zip",
+      "size": 516715507
+    },
+    {
+      "version": "16.0.5I",
+      "url": "https://github.com/jogamerforgames2021/AmongUsLauncherNew/releases/download/16.0.5I/app.zip",
+      "size": 643473486
+    }
+  ]
+}

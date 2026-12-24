@@ -66,6 +66,7 @@ if [[ ! -x "$RESOURCES/HighballHelper/highball" ]] ||
   bash "$ROOT/macos/package_highball_helper.sh"
 fi
 cp "$ROOT/games.json" "$RESOURCES/games.json"
+cp "$ROOT/among_us_versions.json" "$RESOURCES/among_us_versions.json"
 cp "$ROOT/spikes/highball/readiness.py" "$RESOURCES/readiness.py"
 cp "$ROOT/spikes/highball/probe.py" "$RESOURCES/probe.py"
 mkdir -p "$RESOURCES/Backend"

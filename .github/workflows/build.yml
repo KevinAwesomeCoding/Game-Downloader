@@ -8,6 +8,8 @@ on:
     branches: [main, 'codex/**']
     paths:
       - 'main.py'
+      - 'among_us_versions.py'
+      - 'among_us_versions.json'
       - 'support_diagnostics.py'
       - 'remote_support/**'
       - 'requirements.txt'
@@ -35,6 +37,8 @@ on:
     branches: [main]
     paths:
       - 'main.py'
+      - 'among_us_versions.py'
+      - 'among_us_versions.json'
       - 'support_diagnostics.py'
       - 'remote_support/**'
       - 'requirements.txt'
@@ -247,6 +251,7 @@ jobs:
           --runtime-hook tools/windows_dll_safety_hook.py
           --add-data "build/host-resolver/HostResolver;HostResolver"
           --add-data "games.json;."
+          --add-data "among_us_versions.json;."
           --add-data "bin/7z.exe;bin"
           --add-data "bin/7z.dll;bin"
           --add-data "assets/icons/game-installer.png;assets/icons"
@@ -355,7 +360,9 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$APP_DESTINATION" "$RUNNER_TEMP/GameInstaller-macOS-arm64.zip"
 
       - name: Check macOS updater selection and install flow
-        run: bash macos/check_updates.sh
+        run: |
+          bash macos/check_updates.sh
+          cd macos/GameDownloaderMac && swift test
 
       - name: Verify live hosted downloads with the Mac helper
         if: github.event_name == 'workflow_dispatch'

@@ -246,7 +246,18 @@ final class AppModel: ObservableObject {
         }, uniquingKeysWith: { first, _ in first })
 
         let editions = games.flatMap { game in
-            [game] + (game.morePlayersGame().map { [$0] } ?? [])
+            var variants = [game] + (game.morePlayersGame().map { [$0] } ?? [])
+            if game.id == "among-us" {
+                for folder in folders {
+                    let name = folder.lastPathComponent
+                    guard name.hasPrefix("Among Us (Normal "), name.hasSuffix(")") else { continue }
+                    let tag = String(name.dropFirst("Among Us (Normal ".count).dropLast())
+                    if let variant = game.amongUsNormalGame(AmongUsVersion(version: tag, url: "", size: nil)) {
+                        variants.append(variant)
+                    }
+                }
+            }
+            return variants
         }
         ownedInstallations = editions.compactMap { game in
             let folderName = Self.gameFolderName(game.name)
@@ -1821,9 +1832,20 @@ private struct GameDetailsSheet: View {
     @State private var accent = CardAccent.fallback
     @State private var heroAppeared = false
     @State private var heroImage: NSImage?
+    @State private var auModded = false
+    @State private var auVersions: [AmongUsVersion] = []
+    @State private var auSelectedURL = ""
+    @State private var auLatest = ""
+    @State private var auVerified = false
+    @State private var auStatus = "Checking available versions…"
 
     private var selectedEdition: Game? {
-        useMorePlayers ? game.morePlayersGame() : game
+        if game.id == "among-us" {
+            if auModded { return game }
+            guard let version = auVersions.first(where: { $0.url == auSelectedURL }) else { return nil }
+            return game.amongUsNormalGame(version)
+        }
+        return useMorePlayers ? game.morePlayersGame() : game
     }
 
     private var heroURLs: [URL] {
@@ -1887,6 +1909,23 @@ private struct GameDetailsSheet: View {
             .shadow(color: accent.opacity(0.22), radius: 22, y: 8)
             Text(game.description ?? "No description provided.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if game.id == "among-us" {
+                Picker("Among Us edition", selection: $auModded) {
+                    Text("Normal").tag(false)
+                    Text("Modded — TOU-Mira").tag(true)
+                }.pickerStyle(.segmented)
+                if !auModded {
+                    Picker("Version", selection: $auSelectedURL) {
+                        ForEach(auVersions) { version in
+                            Text(version.version == auLatest ? "\(auVerified ? "Latest" : "Last known latest"): \(version.version)" : version.version)
+                                .tag(version.url)
+                        }
+                    }
+                    Text(auStatus).font(.footnote).foregroundStyle(.secondary)
+                    Text("Each version installs separately. These Windows builds require Highball; Mac compatibility is unverified.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             if let edition = game.morePlayers, edition.zipUrl.firstURL != nil {
                 Picker("Edition", selection: $useMorePlayers) {
                     Text("Normal").tag(false)
@@ -1913,9 +1952,9 @@ private struct GameDetailsSheet: View {
                 )
             }
             HStack(spacing: 16) {
-                if !useMorePlayers, let size = game.size { Label(size, systemImage: "internaldrive") }
+                if game.id != "among-us", !useMorePlayers, let size = game.size { Label(size, systemImage: "internaldrive") }
                 if !useMorePlayers, let players = game.players { Label(players, systemImage: "person.2") }
-                if !useMorePlayers, let version = game.version { Text("v\(version)") }
+                if !useMorePlayers, let version = selectedEdition?.version { Text("v\(version)") }
             }.font(.callout).foregroundStyle(.secondary)
             Spacer()
             Text("\(selectedEdition?.isSteamEntry == true ? "This entry opens Windows Steam in the selected Highball bottle. Its repair-only flow is not implemented yet." : model.hasRecordedHighballRecipe(for: selectedEdition?.id ?? "") ? "Downloads the game to the selected folder, then adds its executable, title, cover, and settings to the selected Highball bottle. Missing Steam or Visual C++ components can be set up first. The game does not launch automatically." : "Downloads the game to the selected folder, detects a likely game executable, and adds it to the selected Highball bottle with default settings plus any detected DLL-loading overrides. If detection is uncertain, choose the .exe yourself; you can change it later.")")
@@ -1924,7 +1963,7 @@ private struct GameDetailsSheet: View {
             HStack {
                 Button("Choose folder…", action: model.chooseInstallFolder)
                 Spacer()
-                if game.id == "among-us" {
+                if game.id == "among-us" && auModded {
                     Text("After adding the game, install bundled BetterCrewLink from Downloads.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -1940,6 +1979,24 @@ private struct GameDetailsSheet: View {
         .frame(minWidth: 680, idealWidth: 780, maxWidth: 900,
                minHeight: 580, idealHeight: 720, maxHeight: 900)
         .background(Color(red: 0.055, green: 0.071, blue: 0.11))
+        .task(id: game.id) {
+            guard game.id == "among-us", let catalog = AmongUsVersions.bundled() else {
+                if game.id == "among-us" { auStatus = "The version list is unavailable." }
+                return
+            }
+            auVersions = catalog.versions
+            auLatest = catalog.lastKnownLatest
+            auSelectedURL = catalog.versions.first(where: { $0.version == auLatest })?.url ?? catalog.versions.first?.url ?? ""
+            let initialSelection = auSelectedURL
+            let result = await catalog.refresh()
+            auVersions = result.versions
+            auLatest = result.latest
+            auVerified = result.verified && result.versions.contains(where: { $0.version == result.latest })
+            if auSelectedURL == initialSelection || !result.versions.contains(where: { $0.url == auSelectedURL }) {
+                auSelectedURL = result.versions.first(where: { $0.version == result.latest })?.url ?? result.versions.first?.url ?? ""
+            }
+            auStatus = "\(result.versions.count) versions. " + (auVerified ? "Latest checked with AU Launcher." : "Latest could not be confirmed.") + (result.partial ? " Some release lists could not be refreshed." : "")
+        }
         .task(id: game.id) {
             accent = await CardAccent.color(for: game)
             for url in heroURLs {
