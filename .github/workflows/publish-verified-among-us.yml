@@ -1,0 +1,55 @@
+name: Publish verified Among Us build
+on:
+  push:
+    branches: [codex/publish-among-us-verified]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify successful source build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/51638035090" --jq '[.head_sha,.status,.conclusion] | join(" ")')
+          test "$result" = '397811ec21780c05f8eba2dc4e96984f522e31ec completed success'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51638035090
+          name: windows-release-files
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51638035090
+          name: macos-release-files
+          path: release-assets
+      - name: Validate release files and prepare notes
+        id: prepare
+        run: |
+          test -s release-assets/GameInstaller-windows-x64.exe
+          test -s release-assets/GameInstaller.zip
+          test -s release-assets/GameInstaller-macOS-arm64.zip
+          tag="v1.4-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          cat > release-body.md <<'NOTES'
+          Among Us now offers the existing TOU-Mira edition and selectable normal versions on Windows and macOS. Version lists refresh from the AU Launcher repositories, and normal versions install separately.
+
+          Windows: Download GameInstaller-windows-x64.exe, or extract GameInstaller.zip and run GameInstaller.exe.
+
+          macOS: Download GameInstaller-macOS-arm64.zip. This Apple silicon build requires macOS 14 or later and is ad-hoc signed. The Among Us archives are Windows builds and require Highball; compatibility is unverified.
+
+          These packages were built and tested in GitHub Actions run 51638035090 from commit 397811ec21780c05f8eba2dc4e96984f522e31ec.
+          NOTES
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prepare.outputs.tag }}
+          name: Game Installer ${{ steps.prepare.outputs.tag }}
+          target_commitish: 397811ec21780c05f8eba2dc4e96984f522e31ec
+          draft: false
+          prerelease: false
+          files: release-assets/*
+          body_path: release-body.md
