@@ -32,7 +32,10 @@ struct MacRemoteSupportWindow: View {
     }
 
     private var selectedGrants: MacSupportGrants {
-        MacSupportGrants(screen: allowScreen, diagnostics: allowDiagnostics, shell: allowShell, input: allowInput)
+        if selectedMode == .assistance {
+            return MacSupportGrants(screen: true, diagnostics: true, shell: true, input: true)
+        }
+        return MacSupportGrants(screen: allowScreen, diagnostics: allowDiagnostics, shell: allowShell, input: allowInput)
     }
 
     var body: some View {
@@ -102,11 +105,12 @@ struct MacRemoteSupportWindow: View {
             .frame(minWidth: 460, minHeight: 420)
         }
         .onChange(of: controller.pendingPairing != nil) { _, waiting in
-            if waiting {
-                allowScreen = controller.grants.screen
-                allowDiagnostics = controller.grants.diagnostics
-                allowShell = controller.grants.shell
-                allowInput = controller.grants.input
+            if waiting && controller.activeMode == .diagnostics {
+                let requested = controller.pendingPairing?["requested_capabilities"] as? [String: Any] ?? [:]
+                allowScreen = requested["screen"] as? Bool ?? controller.grants.screen
+                allowDiagnostics = requested["commands"] as? Bool ?? controller.grants.diagnostics
+                allowShell = requested["repair"] as? Bool ?? controller.grants.shell
+                allowInput = requested["control"] as? Bool ?? controller.grants.input
                 showPairingConsent = true
             }
         }
@@ -120,7 +124,9 @@ struct MacRemoteSupportWindow: View {
 
     private var startPanel: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Choose the connection type and permissions before sharing a one-time code.")
+            Text(selectedMode == .assistance
+                 ? "Starting assistance allows an authenticated supporter to view the screen, run shell commands, and control this Mac without further prompts."
+                 : "Choose diagnostics-only support. You will share a one-time code and approve each report separately.")
                 .font(.callout).foregroundStyle(.secondary)
             Picker("Session type", selection: $selectedMode) {
                 ForEach(MacSupportMode.allCases) { mode in Text(mode.label).tag(mode) }
@@ -145,13 +151,10 @@ struct MacRemoteSupportWindow: View {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                GroupBox("Permissions to request") {
+                GroupBox("Access granted when you start") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Window list and screen capture", isOn: $allowScreen)
-                        Toggle("Fixed read-only diagnostics", isOn: $allowDiagnostics)
-                        Toggle("Run shell commands as my Mac user", isOn: $allowShell)
-                        Toggle("App, mouse and keyboard control", isOn: $allowInput)
-                        Text("You approve selected capabilities once when pairing. Requests within those capabilities run without another prompt until you pause or disconnect. App control can operate accessible controls in the background; mouse and keyboard input remains available for games and canvas-based apps. App control requires Accessibility; global mouse and keyboard events may also need separate Device Control access.")
+                        Text("Window and screen capture, diagnostics, shell commands, app control, mouse and keyboard.")
+                        Text("Access continues until you pause or disconnect. macOS Screen Recording and Accessibility permissions may be required; commands run with this app's user permissions.")
                             .font(.caption).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -171,29 +174,21 @@ struct MacRemoteSupportWindow: View {
     }
 
     private func beginSession() {
-        Task {
-            let checkScreenCapture = selectedMode == .assistance && selectedGrants.screen
-            var permissions = await MacSupportSystemPermissions.current(checkScreenCapture: checkScreenCapture)
-            let missing = permissions.missing(for: selectedMode, grants: selectedGrants)
-            guard !missing.isEmpty else {
-                controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
-                return
-            }
-
-            // Ask macOS from the same app bundle that will use the permission.
-            for permission in missing { permission.requestFromCurrentApp() }
-            permissions = await MacSupportSystemPermissions.current(checkScreenCapture: checkScreenCapture)
-            let stillMissing = permissions.missing(for: selectedMode, grants: selectedGrants)
-            guard !stillMissing.isEmpty else {
-                controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
-                return
-            }
-            permissionPreflightRequest = MacSupportPreflightRequest(grants: selectedGrants, missingPermissions: stillMissing)
-        }
+        controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
     }
 
     private var activePanel: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if controller.activeMode == .assistance && !controller.isConnected && controller.pendingPairing == nil {
+                GroupBox("Waiting room") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Request is visible to the authenticated support MCP", systemImage: "person.2.wave.2")
+                            .font(.callout.weight(.semibold))
+                        Text("Your computer and selected target are listed for five minutes. An authenticated supporter can connect with the access granted when you started.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
             if let code = controller.pairingCode {
                 GroupBox("One-time pairing code") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -232,10 +227,30 @@ struct MacRemoteSupportWindow: View {
             if let pairing = controller.pendingPairing {
                 GroupBox("Pairing request") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("\(pairing["supporter_name"] as? String ?? "A supporter") is requesting \(pairing["session_mode"] as? String == "assistance" ? "remote assistance" : "diagnostics access") for \(pairing["game_name"] as? String ?? selectedTarget.name).")
+                        Text("\(pairing["supporter_name"] as? String ?? "A supporter") is requesting \(pairing["session_mode"] as? String == "assistance" ? "remote assistance" : "diagnostics access") for \(pairing["game_name"] as? String ?? selectedTarget.name) on \(pairing["device_label"] as? String ?? "this Mac").")
+                        if let person = pairing["person_name"] as? String, !person.isEmpty {
+                            Text("Device owner label: \(person)").font(.caption).foregroundStyle(.secondary)
+                        }
                         Button("Review identity and permissions…") { showPairingConsent = true }
                             .buttonStyle(.borderedProminent)
                     }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            if let command = controller.pendingCommand,
+               let task = command["task"] as? [String: Any],
+               let shell = task["command"] as? String {
+                GroupBox("Review this exact shell command") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(shell).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Button("Decline command", role: .destructive) { controller.declinePendingCommand() }
+                            Spacer()
+                            Button("Run this command once") { controller.approvePendingCommand() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
                 }
             }
 

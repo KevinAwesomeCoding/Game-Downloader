@@ -25,7 +25,14 @@ REQUEST_TTL = 600
 REPORT_LIMIT = 512 * 1024
 TOOL_DEFINITIONS = [
     {"name": "pair_device", "description": "Claim a device's one-time code. The device owner confirms the session once; access is then active until paused or disconnected.", "inputSchema": {"type": "object", "properties": {"pairing_code": {"type": "string"}}, "required": ["pairing_code"]}},
+    {"name": "list_join_requests", "description": "List unexpired assistance requests in the waiting room. Updated clients grant access when the owner starts assistance; older clients may prompt when pairing.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "clear_expired_join_requests", "description": "Remove expired assistance join requests and their revoked device records from this waiting room.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "accept_join_request", "description": "Claim one waiting assistance request. Updated clients pair automatically using access granted at session start; older clients may prompt.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}, "requested_capabilities": {"type": "object"}}, "required": ["device_id"]}},
+    {"name": "accept_join_requests", "description": "Claim up to ten selected waiting requests serially. Updated clients pair automatically; older clients may prompt.", "inputSchema": {"type": "object", "properties": {"requests": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "object", "required": ["device_id"]}}}, "required": ["requests"]}},
+    {"name": "deny_join_request", "description": "Decline and revoke one waiting assistance request.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
+    {"name": "deny_join_requests", "description": "Decline up to ten selected waiting requests independently.", "inputSchema": {"type": "object", "properties": {"device_ids": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string"}}}, "required": ["device_ids"]}},
     {"name": "list_devices", "description": "List this supporter's active, consented diagnostic and assistance sessions.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "run_remote_assistance_batch", "description": "Send one explicit action independently to up to ten selected devices. Each result and permission check is per device. Serial by default; parallel only for independent actions.", "inputSchema": {"type": "object", "properties": {"device_ids": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string"}}, "task": {"type": "object", "required": ["type"]}, "parallel": {"type": "boolean"}}, "required": ["device_ids", "task"]}},
     {"name": "request_diagnostics", "description": "Ask the device owner to approve a diagnostics report for the locally selected game.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
     {"name": "get_diagnostics", "description": "Check a report request, or retrieve its one-time report after local approval.", "inputSchema": {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}},
     {"name": "end_diagnostics_session", "description": "End one of this supporter's active diagnostic sessions.", "inputSchema": {"type": "object", "properties": {"device_id": {"type": "string"}}, "required": ["device_id"]}},
@@ -67,6 +74,8 @@ class RelayState:
                     device.update({"status": "ended", "pairing_code": None})
                 del self.pairing_codes[code]
         for device_id, device in list(self.devices.items()):
+            if device.get("status") in ("waiting", "pairing", "consent_pending") and device.get("pair_expires_at", now + 1) <= now:
+                device.update({"status": "expired", "token_hash": None, "pairing_code": None})
             if device["status"] == "active" and now - device["last_seen"] > SESSION_TTL:
                 device["status"] = "ended"
                 device["token"] = None
@@ -91,23 +100,76 @@ class RelayState:
     def start_pairing(self, payload):
         game_id = str(payload.get("game_id", ""))[:120]
         game_name = str(payload.get("game_name", ""))[:160]
+        device_label = str(payload.get("device_label", "") or "Windows PC")[:120]
+        person_name = str(payload.get("person_name", "") or "")[:120]
+        requested = payload.get("requested_capabilities") if isinstance(payload.get("requested_capabilities"), dict) else {}
         session_mode = "assistance" if payload.get("session_mode") == "assistance" else "diagnostics"
+        waiting_room = session_mode == "assistance" and payload.get("waiting_room") is True
         platform = payload.get("platform") if payload.get("platform") in ("macOS", "Windows") else "unknown"
         if not game_id or not game_name:
             raise ValueError("Select a game before starting support")
         with self.lock:
             self._cleanup()
             device_id = secrets.token_urlsafe(12)
-            code = secrets.token_urlsafe(10)
+            code = None if waiting_room else secrets.token_urlsafe(10)
+            device_token = secrets.token_urlsafe(32) if waiting_room else None
+            created_at = self.clock()
             self.devices[device_id] = {
-                "device_id": device_id, "game_id": game_id, "game_name": game_name,
-                "status": "pairing", "pairing_code": code, "pairing_request_id": None,
-                "token_hash": None, "created_at": self.clock(),
-                "last_seen": self.clock(), "pending_request": None, "session_mode": session_mode, "platform": platform,
+                "device_id": device_id, "game_id": game_id, "game_name": game_name, "device_label": device_label, "person_name": person_name,
+                "status": "waiting" if waiting_room else "pairing", "pairing_code": code, "pairing_request_id": None,
+                "token_hash": hashlib.sha256(device_token.encode()).hexdigest() if device_token else None, "created_at": created_at, "pair_expires_at": created_at + PAIR_TTL,
+                "last_seen": created_at, "pending_request": None, "session_mode": session_mode, "platform": platform,
                 "grants": {"screen": False, "commands": False, "repair": False, "control": False}, "control_paused": True,
+                "requested_capabilities": {key: requested.get(key) is True for key in ("screen", "commands", "repair", "control")},
             }
-            self.pairing_codes[code] = {"device_id": device_id, "created_at": self.clock()}
-            return {"device_id": device_id, "pairing_code": code, "expires_in_seconds": PAIR_TTL}
+            if code: self.pairing_codes[code] = {"device_id": device_id, "created_at": created_at}
+            return ({"device_id": device_id, "device_token": device_token, "status": "waiting", "expires_in_seconds": PAIR_TTL}
+                    if waiting_room else {"device_id": device_id, "pairing_code": code, "expires_in_seconds": PAIR_TTL})
+
+    def list_join_requests(self):
+        with self.lock:
+            self._cleanup()
+            now = self.clock()
+            return [{"device_id": d["device_id"], "status": "waiting" if d.get("status") == "waiting" else "awaiting_device_approval", "person_name": d.get("person_name", ""), "game_id": d["game_id"], "game_name": d["game_name"], "device_label": d.get("device_label", "Windows PC"), "platform": d.get("platform", "unknown"), "session_mode": d.get("session_mode"), "requested_capabilities": d.get("requested_capabilities", {}), "created_at": d["created_at"], "expires_at": d["pair_expires_at"]}
+                    for d in self.devices.values() if d.get("pair_expires_at", 0) > now and (d.get("status") == "waiting" or (d.get("status") == "consent_pending" and d.get("supporter_name") == self.supporter_name))]
+
+    def clear_expired_join_requests(self):
+        with self.lock:
+            now = self.clock()
+            self._cleanup()
+            expired_ids = [device_id for device_id, device in self.devices.items()
+                           if device.get("session_mode") == "assistance"
+                           and device.get("pair_expires_at") is not None
+                           and device["pair_expires_at"] <= now
+                           and device.get("status") == "expired"]
+            for device_id in expired_ids:
+                del self.devices[device_id]
+            return {"cleared": len(expired_ids)}
+
+    def accept_join_request(self, device_id, requested_capabilities=None):
+        with self.lock:
+            self._cleanup()
+            device = self.devices.get(device_id)
+            if not device or device.get("session_mode") != "assistance":
+                raise ValueError("Waiting request was not found or has expired")
+            if device.get("status") == "consent_pending" and device.get("supporter_name") == self.supporter_name:
+                return {"request_id": device["pairing_request_id"], "device_id": device_id, "status": "awaiting_device_approval"}
+            if device.get("status") != "waiting": raise ValueError("Waiting request was not found or has expired")
+            device["status"] = "consent_pending"
+            device["pairing_request_id"] = secrets.token_urlsafe(16)
+            device["supporter_name"] = self.supporter_name
+            if isinstance(requested_capabilities, dict):
+                device["requested_capabilities"] = {key: requested_capabilities.get(key) is True for key in ("screen", "commands", "repair", "control")}
+            return {"request_id": device["pairing_request_id"], "device_id": device_id, "status": "awaiting_device_approval"}
+
+    def deny_join_request(self, device_id):
+        with self.lock:
+            self._cleanup()
+            device = self.devices.get(device_id)
+            if not device or device.get("session_mode") != "assistance" or device.get("status") not in ("waiting", "consent_pending") or (device.get("status") == "consent_pending" and device.get("supporter_name") != self.supporter_name):
+                raise ValueError("Waiting request was not found or has expired")
+            device.update({"status": "declined", "token_hash": None, "pairing_code": None})
+            return {"status": "declined", "device_id": device_id}
 
     def claim_pairing(self, code):
         with self.lock:
@@ -135,7 +197,7 @@ class RelayState:
             device = self._device_from_credentials(payload)
             device["last_seen"] = self.clock()
             if device["status"] == "consent_pending":
-                return {"event": {"type": "pairing_request", "request_id": device["pairing_request_id"], "supporter_name": device["supporter_name"], "game_name": device["game_name"], "session_mode": device.get("session_mode", "diagnostics")}}
+                return {"event": {"type": "pairing_request", "request_id": device["pairing_request_id"], "supporter_name": device["supporter_name"], "person_name": device.get("person_name", ""), "device_label": device.get("device_label", "Windows PC"), "requested_capabilities": device.get("requested_capabilities", {}), "game_name": device["game_name"], "session_mode": device.get("session_mode", "diagnostics")}}
             if device["status"] != "active":
                 return {"event": None, "status": device["status"]}
             request_id = device.get("pending_request")
@@ -160,8 +222,7 @@ class RelayState:
                     return {"status": "declined"}
                 if device["status"] != "consent_pending":
                     raise ValueError("Pairing request is no longer active")
-                device["status"] = "ended"
-                device["pairing_code"] = None
+                device.update({"status": "declined", "pairing_code": None, "token_hash": None})
                 return {"status": "declined"}
             token = payload.get("device_token", "")
             if len(token) < 40:
@@ -192,12 +253,12 @@ class RelayState:
     def device_cancel_pairing(self, payload):
         with self.lock:
             device = self._device_from_credentials(payload)
-            if device["status"] not in ("pairing", "consent_pending"):
+            if device["status"] not in ("waiting", "pairing", "consent_pending"):
                 raise ValueError("Pairing is no longer pending")
             code = device.get("pairing_code")
             if code:
                 self.pairing_codes.pop(code, None)
-            device.update({"status": "ended", "pairing_code": None, "token": None})
+            device.update({"status": "ended", "pairing_code": None, "token": None, "token_hash": None})
             return {"status": "ended"}
 
     def request_diagnostics(self, device_id):
@@ -357,7 +418,7 @@ class RelayState:
     def supporter_list_devices(self):
         with self.lock:
             self._cleanup()
-            return [{"device_id": d["device_id"], "game_id": d["game_id"], "game_name": d["game_name"], "status": d["status"], "supporter_name": d.get("supporter_name"), "session_mode": d.get("session_mode", "diagnostics"), "platform": d.get("platform", "unknown"), "grants": d.get("grants", {}), "control_paused": d.get("control_paused", True)}
+            return [{"device_id": d["device_id"], "person_name": d.get("person_name", ""), "device_label": d.get("device_label", "Windows PC"), "game_id": d["game_id"], "game_name": d["game_name"], "status": d["status"], "supporter_name": d.get("supporter_name"), "session_mode": d.get("session_mode", "diagnostics"), "platform": d.get("platform", "unknown"), "grants": d.get("grants", {}), "control_paused": d.get("control_paused", True), "current_action": ((self.assistance.get(d.get("pending_request")) or {}).get("task", {}).get("type") if (self.assistance.get(d.get("pending_request")) or {}).get("status") in ("pending", "approved") else None)}
                     for d in self.devices.values() if d["status"] == "active"]
 
     def supporter_get_report(self, request_id):
@@ -375,7 +436,7 @@ class RelayState:
 
     def _owned_device(self, device_id):
         device = self.devices.get(device_id)
-        if not device or device.get("supporter_name") != self.supporter_name:
+        if not device or device.get("supporter_name") != self.supporter_name or device.get("status") != "active":
             raise ValueError("Device is not paired to this supporter")
         return device
 
@@ -403,8 +464,46 @@ class RelayState:
     def supporter_tool(self, name, arguments):
         if name == "pair_device":
             return self.claim_pairing(str(arguments.get("pairing_code", "")))
+        if name == "list_join_requests": return {"requests": self.list_join_requests()}
+        if name == "clear_expired_join_requests": return self.clear_expired_join_requests()
+        if name == "accept_join_request": return self.accept_join_request(str(arguments.get("device_id", "")), arguments.get("requested_capabilities"))
+        if name == "accept_join_requests":
+            entries = arguments.get("requests")
+            if not isinstance(entries, list) or not 1 <= len(entries) <= 10 or any(not isinstance(entry, dict) or not isinstance(entry.get("device_id"), str) for entry in entries) or len({entry["device_id"] for entry in entries}) != len(entries): raise ValueError("Select one to ten distinct waiting requests")
+            results = []
+            for entry in entries:
+                try: results.append(self.accept_join_request(entry["device_id"], entry.get("requested_capabilities")))
+                except ValueError as exc: results.append({"device_id": entry["device_id"], "status": "skipped", "reason": str(exc)[:200]})
+            return {"mode": "serial", "results": results}
+        if name == "deny_join_request": return self.deny_join_request(str(arguments.get("device_id", "")))
+        if name == "deny_join_requests":
+            ids = arguments.get("device_ids")
+            if not isinstance(ids, list) or not 1 <= len(ids) <= 10 or any(not isinstance(item, str) for item in ids) or len(set(ids)) != len(ids): raise ValueError("Select one to ten distinct waiting requests")
+            results = []
+            for device_id in ids:
+                try: results.append(self.deny_join_request(device_id))
+                except ValueError as exc: results.append({"device_id": device_id, "status": "skipped", "reason": str(exc)[:200]})
+            return {"mode": "serial", "results": results}
         if name == "list_devices":
             return {"devices": self.supporter_list_devices()}
+        if name == "run_remote_assistance_batch":
+            device_ids, task = arguments.get("device_ids"), arguments.get("task")
+            if not isinstance(device_ids, list) or not 1 <= len(device_ids) <= 10 or len(set(device_ids)) != len(device_ids) or not isinstance(task, dict):
+                raise ValueError("Select between one and ten distinct devices and a valid task")
+            def run_one(device_id):
+                identity = {"device_id": device_id}
+                try:
+                    device = self._owned_device(device_id)
+                    identity = {"device_id": device_id, "person_name": device.get("person_name", ""), "device_label": device.get("device_label", "Windows PC"), "game_name": device["game_name"]}
+                    return {**identity, **self.request_assistance(device_id, dict(task))}
+                except (ValueError, TypeError) as exc: return {**identity, "status": "skipped", "reason": str(exc)[:200]}
+            if arguments.get("parallel") is True:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(10, len(device_ids))) as pool: results = list(pool.map(run_one, device_ids))
+                mode = "parallel"
+            else:
+                results = [run_one(device_id) for device_id in device_ids]; mode = "serial"
+            return {"mode": mode, "results": results}
         if name == "request_diagnostics":
             return self.request_diagnostics(str(arguments.get("device_id", "")))
         if name == "get_diagnostics":
@@ -502,8 +601,10 @@ def make_handler(state):
             try:
                 path = urlsplit(self.path).path
                 payload = self._read()
-                with state.lock:
-                    result = self._dispatch(path, payload)
+                # State methods take the lock around each operation. Do not
+                # hold it around MCP dispatch: batch calls may fan out to
+                # worker threads that need the same state lock.
+                result = self._dispatch(path, payload)
                 if result is None:
                     self.send_response(202)
                     self.send_header("Content-Length", "0")

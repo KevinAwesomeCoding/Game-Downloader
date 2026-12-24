@@ -80,12 +80,22 @@ class RelayClient:
         except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, ConnectionError) as exc:
             raise RelayConnectionError(connection_message(exc)) from exc
 
-    def start_pairing(self, game, session_mode="diagnostics", platform="Windows"):
+    def start_pairing(self, game, session_mode="diagnostics", platform="Windows", waiting_room=False,
+                      device_label=None, person_name=None, requested_capabilities=None):
         if game is None:
             game_id, game_name = "windows-general", "Windows PC (general assistance)"
         else:
             game_id, game_name = game.id, game.name
-        return self.post("/v1/device/pairing", {"game_id": game_id, "game_name": game_name, "session_mode": session_mode, "platform": platform})
+        payload = {"game_id": game_id, "game_name": game_name,
+                   "device_label": str(device_label or socket.gethostname())[:120],
+                   "person_name": str(person_name or "")[:120], "session_mode": session_mode,
+                   "platform": platform, "waiting_room": bool(waiting_room)}
+        if isinstance(requested_capabilities, dict):
+            payload["requested_capabilities"] = {
+                name: requested_capabilities.get(name) is True
+                for name in ("screen", "commands", "repair", "control")
+            }
+        return self.post("/v1/device/pairing", payload)
 
     def poll_device(self, *, pairing_code=None, device_token=None):
         return self.post("/v1/device/poll", {"pairing_code": pairing_code, "device_token": device_token})
@@ -93,8 +103,8 @@ class RelayClient:
     def decide_pairing(self, pairing_code, request_id, allow, device_token=None, grants=None):
         return self.post("/v1/device/pairing-decision", {"pairing_code": pairing_code, "request_id": request_id, "allow": bool(allow), "device_token": device_token, "grants": grants or {}})
 
-    def cancel_pairing(self, pairing_code):
-        return self.post("/v1/device/cancel", {"pairing_code": pairing_code})
+    def cancel_pairing(self, pairing_code=None, device_token=None):
+        return self.post("/v1/device/cancel", {"pairing_code": pairing_code, "device_token": device_token})
 
     def decide_diagnostics(self, device_token, request_id, allow, include_logs=False):
         return self.post("/v1/device/diagnostics-decision", {"device_token": device_token, "request_id": request_id, "allow": bool(allow), "include_logs": bool(include_logs)})
@@ -128,6 +138,24 @@ class RelayClient:
 
     def supporter_pair(self, pairing_code):
         return self.supporter_call("pair_device", {"pairing_code": pairing_code})
+
+    def supporter_list_join_requests(self):
+        return self.supporter_call("list_join_requests", {})["requests"]
+
+    def supporter_clear_expired_join_requests(self):
+        return self.supporter_call("clear_expired_join_requests", {})
+
+    def supporter_accept_join_request(self, device_id, requested_capabilities=None):
+        return self.supporter_call("accept_join_request", {"device_id": device_id, "requested_capabilities": requested_capabilities or {}})
+
+    def supporter_accept_join_requests(self, requests):
+        return self.supporter_call("accept_join_requests", {"requests": list(requests)})
+
+    def supporter_deny_join_request(self, device_id):
+        return self.supporter_call("deny_join_request", {"device_id": device_id})
+
+    def supporter_deny_join_requests(self, device_ids):
+        return self.supporter_call("deny_join_requests", {"device_ids": list(device_ids)})
 
     def supporter_list_devices(self):
         return self.supporter_call("list_devices", {})["devices"]
@@ -167,3 +195,6 @@ class RelayClient:
 
     def supporter_end_assistance(self, device_id):
         return self.supporter_call("end_remote_assistance", {"device_id": device_id})
+
+    def supporter_run_assistance_batch(self, device_ids, task, parallel=False):
+        return self.supporter_call("run_remote_assistance_batch", {"device_ids": list(device_ids), "task": dict(task), "parallel": bool(parallel)})

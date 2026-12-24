@@ -315,10 +315,14 @@ class OwnedGamesTests(unittest.TestCase):
         self.assertEqual(dialog.windowTitle(), "Remote assistance — Windows PC (general assistance)")
         self.assertEqual(dialog.game_name, "Windows PC (general assistance)")
         self.assertEqual(dialog.status.text(), "Not connected")
+        self.assertGreaterEqual(dialog.height(), dialog.sizeHint().height())
 
-    def test_remote_assistance_confirmation_enables_full_access_and_pause_is_immediate(self):
+    def test_remote_assistance_confirmation_uses_independent_capability_choices_and_pause_is_immediate(self):
         grants = AssistanceGrantDialog({"supporter_name": "Kevin"}, self.game.name)
-        self.assertEqual(grants.grants(), {"screen": True, "commands": True, "repair": True, "control": True})
+        self.assertEqual(grants.grants(), {"screen": False, "commands": False, "repair": False, "control": False})
+        grants.screen_grant.setChecked(True)
+        grants.command_grant.setChecked(True)
+        self.assertEqual(grants.grants(), {"screen": True, "commands": False, "repair": True, "control": False})
         dialog = RemoteAssistanceDialog(self.game)
         worker = RemoteAssistanceWorker(RelayClient("http://127.0.0.1:8765"), self.game)
         worker._grants.update({"screen": True, "commands": True, "repair": True, "control": True})
@@ -333,6 +337,36 @@ class OwnedGamesTests(unittest.TestCase):
         self.assertFalse(worker._control_paused.is_set())
         self.assertIn("Remote access active", dialog.control_status.text())
 
+    def test_expired_waiting_request_does_not_retry_cleanup_with_revoked_credential(self):
+        class ExpiredRelay:
+            cancel_calls = 0
+
+            def start_pairing(self, *_args, **_kwargs):
+                return {"device_token": "x" * 48}
+
+            def poll_device(self, **_kwargs):
+                return {"event": None, "status": "expired"}
+
+            def cancel_pairing(self, **_kwargs):
+                self.cancel_calls += 1
+                raise AssertionError("expired credentials have already been revoked")
+
+        class NoopWinReach:
+            def close(self):
+                pass
+
+        relay = ExpiredRelay()
+        statuses = []
+        errors = []
+        with patch("main.WinReachMcpClient", NoopWinReach):
+            worker = RemoteAssistanceWorker(relay, self.game)
+        worker.status_changed.connect(statuses.append)
+        worker.error.connect(errors.append)
+        worker.run()
+        self.assertEqual(relay.cancel_calls, 0)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("credential was revoked" in status for status in statuses))
+
     def test_remote_assistance_uses_two_local_clients_and_real_windows_diagnostics(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(RelayState("assist-test-token", "Kevin")))
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
@@ -346,15 +380,26 @@ class OwnedGamesTests(unittest.TestCase):
             def exec(self): return QDialog.DialogCode.Accepted
             def grants(self): return {"screen": True, "commands": True, "repair": True, "control": True}
 
-        with patch("main.AssistanceGrantDialog", ApprovedGrant):
+        reviewed_commands = []
+        def approve_exact_command(request):
+            reviewed_commands.append(request["task"]["command"])
+            dialog.worker.respond({"allow": True})
+
+        with patch("main.AssistanceGrantDialog", side_effect=AssertionError("Pairing should not prompt")), patch.object(dialog, "_review_remote_command", approve_exact_command):
+            dialog.request_screen.setChecked(True)
+            dialog.request_control.setChecked(True)
             dialog._start()
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and "One-time assistance code:" not in dialog.pairing_code.text():
+            while time.monotonic() < deadline and "Waiting room request" not in dialog.pairing_code.text():
                 self.app.processEvents(); time.sleep(0.02)
-            self.assertIn("One-time assistance code:", dialog.pairing_code.text())
-            code = dialog.pairing_code.text().splitlines()[0].split(": ", 1)[1]
-            self.assertGreaterEqual(len(code), 12)
-            paired_answer = supporter.supporter_pair(code)
+            self.assertIn("Waiting room request", dialog.pairing_code.text())
+            requests = supporter.supporter_list_join_requests()
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0]["game_name"], "Windows PC (general assistance)")
+            self.assertEqual(requests[0]["requested_capabilities"], {
+                "screen": True, "commands": True, "repair": True, "control": True,
+            })
+            paired_answer = supporter.supporter_accept_join_request(requests[0]["device_id"], {"screen": True, "commands": True, "repair": True, "control": True})
             self.assertEqual(paired_answer["status"], "awaiting_device_approval")
 
             devices = []
@@ -365,12 +410,16 @@ class OwnedGamesTests(unittest.TestCase):
             self.assertEqual(devices[0]["game_id"], "windows-general")
             self.assertEqual(devices[0]["game_name"], "Windows PC (general assistance)")
             self.assertEqual(devices[0]["session_mode"], "assistance")
+            self.assertEqual(devices[0]["device_label"], dialog.device_label.text())
             self.assertEqual(devices[0]["grants"], {"screen": True, "commands": True, "repair": True, "control": True})
             self.assertFalse(devices[0]["control_paused"])
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and "full session access" not in dialog.status.text().lower():
+            while time.monotonic() < deadline and "connected supporter" not in dialog.status.text().lower():
                 self.app.processEvents(); time.sleep(0.02)
-            self.assertIn("full session access", dialog.status.text().lower())
+            self.assertIn("connected supporter", dialog.status.text().lower())
+            self.assertIn("granted access: window and screen access", dialog.status.text().lower())
+            self.assertIn("powershell commands", dialog.status.text().lower())
+            self.assertNotIn("full session access", dialog.status.text().lower())
 
             request = supporter.supporter_run_diagnostic(devices[0]["device_id"], "system_summary")
             result = None
@@ -397,6 +446,7 @@ class OwnedGamesTests(unittest.TestCase):
                 self.assertIsNotNone(command_result)
                 self.assertIn("GI_REMOTE_AUTO_COMMAND_OK", command_result["stdout"])
                 self.assertEqual(command_result["exit_code"], 0)
+                self.assertEqual(reviewed_commands, [])
 
             dialog.pause_button.click()
             self.assertTrue(dialog.worker._control_paused.is_set())

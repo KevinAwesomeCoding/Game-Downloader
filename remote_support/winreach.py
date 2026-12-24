@@ -1,8 +1,8 @@
 """Private stdio bridge to the pinned WinReach MCP server.
 
 The public Game Installer Worker remains the only network-facing MCP endpoint.
-This client starts WinReach locally and only calls it after Game Installer's
-existing per-command owner approval has succeeded. Screenshot and computer
+This client starts WinReach locally during an active assistance session.
+Starting that session grants remote command access. Screenshot and computer
 input stay on the existing adapters because WinReach captures the whole virtual
 desktop and cannot observe Game Installer's immediate local pause flag.
 """
