@@ -50,14 +50,18 @@ class UpdateFlowTests(unittest.TestCase):
         }
 
     def test_stable_update_channel_skips_prereleases(self):
-        prerelease = dict(self.release, prerelease=True)
+        prerelease = dict(self.release, tag_name="v1.4-20261027-23", prerelease=True)
         stable = dict(self.release, tag_name="v1.4-20261027-21", prerelease=False)
         self.assertIs(select_update_release([prerelease, stable]), stable)
         self.assertIsNone(select_update_release([prerelease]))
 
     def test_test_update_channel_can_select_prereleases(self):
-        prerelease = dict(self.release, prerelease=True)
-        self.assertIs(select_update_release([prerelease], allow_prerelease=True), prerelease)
+        stable = dict(self.release, tag_name="v1.4-20261027-21", prerelease=False)
+        older_prerelease = dict(self.release, tag_name="v1.4-20261027-22", prerelease=True)
+        newer_prerelease = dict(self.release, tag_name="v1.4-20261027-23", prerelease=True)
+        self.assertIs(select_update_release(
+            [stable, older_prerelease, newer_prerelease], allow_prerelease=True
+        ), newer_prerelease)
 
     def test_platform_specific_version_prevents_unrelated_update(self):
         platform = dict(self.release)
