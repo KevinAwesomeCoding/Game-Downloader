@@ -128,6 +128,14 @@ class RemoteSupportRelayTests(unittest.TestCase):
         pair_tool = next(tool for tool in tools if tool["name"] == "pair_device")
         self.assertEqual(pair_tool["inputSchema"]["properties"]["pairing_code"], {"type": "string"})
         self.assertNotIn("six", pair_tool["description"].lower())
+        batch_tool = next(tool for tool in tools if tool["name"] == "run_remote_assistance_batch")
+        task_schema = batch_tool["inputSchema"]["properties"]["task"]
+        self.assertIn("game", task_schema["properties"]["type"]["enum"])
+        self.assertEqual(
+            task_schema["properties"]["operation"]["enum"],
+            ["system_summary", "visible_windows", "running_processes", "search", "availability",
+             "install", "update", "launch", "status"],
+        )
 
     def test_remote_assistance_uses_owner_grants_and_pause_blocks_all(self):
         game = type("Game", (), {"id": "assist", "name": "Assist Game"})()
@@ -529,6 +537,52 @@ class RemoteSupportRelayTests(unittest.TestCase):
         approved = supporter.supporter_get_assistance_result(batch["results"][1]["request_id"])
         self.assertEqual(approved["status"], "ready")
         self.assertEqual(approved["result"], {"stdout": "relay batch check", "exit_code": 0})
+        for device, session in zip(devices, sessions):
+            device.end_device_session(session["device_token"])
+
+    def test_structured_game_tasks_require_windows_repair_grant_and_obey_pause(self):
+        state = RelayState("game-api-token", "Kevin")
+        url = self._start_relay(state)
+        supporter = RelayClient(url, supporter_token="game-api-token")
+        devices = [RelayClient(url), RelayClient(url)]
+        sessions = []
+        for index, device in enumerate(devices):
+            session = device.start_pairing(
+                type("Game", (), {"id": f"game-api-{index}", "name": f"Game API PC {index}"})(),
+                session_mode="assistance", waiting_room=True, platform="Windows",
+            )
+            supporter.supporter_accept_join_request(session["device_id"])
+            pairing_event = device.poll_device(device_token=session["device_token"])["event"]
+            device.decide_pairing(
+                None, pairing_event["request_id"], True, session["device_token"],
+                grants={"screen": False, "commands": False, "repair": index == 0, "control": False},
+            )
+            sessions.append(session)
+
+        task = {"type": "game", "operation": "search", "query": "puzzle"}
+        batch = supporter.supporter_run_assistance_batch(
+            [session["device_id"] for session in sessions], task,
+        )
+        self.assertEqual(batch["results"][0]["status"], "awaiting_device_approval")
+        self.assertEqual(batch["results"][1]["status"], "skipped")
+        self.assertIn("repair-command grant", batch["results"][1]["reason"])
+        action = devices[0].poll_device(device_token=sessions[0]["device_token"])["event"]
+        self.assertEqual(action["task"], task)
+        devices[0].decide_assistance(sessions[0]["device_token"], action["request_id"], True)
+        devices[0].publish_assistance_result(
+            sessions[0]["device_token"], action["request_id"], {"operation": "search", "games": []},
+        )
+        self.assertEqual(
+            supporter.supporter_get_assistance_result(batch["results"][0]["request_id"])["result"]["games"], [],
+        )
+        invalid = supporter.supporter_run_assistance_batch(
+            [sessions[0]["device_id"]], {"type": "game", "operation": "shell", "game_id": "one"},
+        )
+        self.assertEqual(invalid["results"][0]["status"], "skipped")
+        self.assertIn("operation is not supported", invalid["results"][0]["reason"])
+        supporter.supporter_pause_control(sessions[0]["device_id"])
+        paused = supporter.supporter_run_assistance_batch([sessions[0]["device_id"]], task)
+        self.assertEqual(paused["results"][0]["status"], "skipped")
         for device, session in zip(devices, sessions):
             device.end_device_session(session["device_token"])
 

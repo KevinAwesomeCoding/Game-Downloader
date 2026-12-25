@@ -337,6 +337,37 @@ class OwnedGamesTests(unittest.TestCase):
         self.assertFalse(worker._control_paused.is_set())
         self.assertIn("Remote access active", dialog.control_status.text())
 
+    def test_remote_game_task_dispatches_to_catalog_api_and_normal_download_queue(self):
+        class Manager:
+            def __init__(self):
+                self.cards = []
+                self.enqueued = []
+            def enqueue(self, game, target):
+                self.enqueued.append((game.id, target))
+
+        class Worker:
+            def __init__(self):
+                self._control_paused = threading.Event()
+                self.response = None
+            def respond(self, response):
+                self.response = response
+
+        manager = Manager()
+        self.window.download_manager = manager
+        dialog = RemoteAssistanceDialog(self.game, self.window)
+        worker = Worker()
+        dialog.worker = worker
+        with patch("main.default_game_directory", return_value=str(self.source)), \
+             patch.object(self.window, "_is_installed_game", return_value=False):
+            dialog._execute_action("game-request", {
+                "type": "game", "operation": "install", "game_id": self.game.id,
+            })
+        self.assertEqual(manager.enqueued, [(self.game.id, str(self.folder))])
+        self.assertEqual(worker.response["result"], {
+            "operation": "install", "game_id": self.game.id, "status": "queued",
+        })
+        self.assertIn("Sharing the remote action result", dialog.status.text())
+
     def test_expired_waiting_request_does_not_retry_cleanup_with_revoked_credential(self):
         class ExpiredRelay:
             cancel_calls = 0
@@ -418,7 +449,7 @@ class OwnedGamesTests(unittest.TestCase):
                 self.app.processEvents(); time.sleep(0.02)
             self.assertIn("connected supporter", dialog.status.text().lower())
             self.assertIn("granted access: window and screen access", dialog.status.text().lower())
-            self.assertIn("powershell commands", dialog.status.text().lower())
+            self.assertIn("powershell and game installer actions", dialog.status.text().lower())
             self.assertNotIn("full session access", dialog.status.text().lower())
 
             request = supporter.supporter_run_diagnostic(devices[0]["device_id"], "system_summary")

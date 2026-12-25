@@ -797,3 +797,39 @@ test("parallel batch actions keep device labels and one-time results independent
   assert.deepEqual((await tool("get_remote_assistance_result", { request_id: batch.results[1].request_id }, assistanceToken)).result.windows[0].title, "B");
   await first.device.end(); await second.device.end();
 });
+
+test("bounded Game Installer tasks require Windows repair grant and honor pause", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "game-support:remote-assist");
+  const allowed = await pairAssistance("game-api-allowed", "Game API Allowed", { repair: true });
+  const denied = await pairAssistance("game-api-denied", "Game API Denied", { repair: false });
+  const mac = await pairAssistance("game-api-mac", "Mac Host", { repair: true }, "macOS");
+  const task = { type: "game", operation: "search", query: "puzzle" };
+  const batch = await tool("run_remote_assistance_batch", {
+    device_ids: [allowed.pairing.device_id, denied.pairing.device_id, mac.pairing.device_id], task,
+  }, assistanceToken);
+  assert.equal(batch.results[0].status, "awaiting_device_approval");
+  assert.equal(batch.results[1].status, "skipped");
+  assert.match(batch.results[1].reason, /repair-command grant/);
+  assert.equal(batch.results[2].status, "skipped");
+  assert.match(batch.results[2].reason, /Windows/);
+  const invalid = await tool("run_remote_assistance_batch", {
+    device_ids: [allowed.pairing.device_id],
+    task: { type: "game", operation: "shell", game_id: "one" },
+  }, assistanceToken);
+  assert.equal(invalid.results[0].status, "skipped");
+  assert.match(invalid.results[0].reason, /not supported/);
+
+  const event = (await allowed.device.poll()).event;
+  assert.deepEqual(event.task, task);
+  await allowed.device.assistanceDecision(event.request_id, true);
+  await allowed.device.assistanceResult(event.request_id, { operation: "search", games: [] });
+  assert.equal((await tool("get_remote_assistance_result", { request_id: batch.results[0].request_id }, assistanceToken)).status, "ready");
+
+  await tool("pause_remote_control", { device_id: allowed.pairing.device_id }, assistanceToken);
+  const paused = await tool("run_remote_assistance_batch", {
+    device_ids: [allowed.pairing.device_id], task,
+  }, assistanceToken);
+  assert.equal(paused.results[0].status, "skipped");
+  await allowed.device.end(); await denied.device.end(); await mac.device.end();
+});

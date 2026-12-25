@@ -65,6 +65,8 @@ from gdk_support import find_gdk_helper, run_gdk_helper, registered_gdk_app
 from remote_support.client import RelayClient, RelayConnectionError, RelayHTTPError
 from remote_support import windows_assistance
 from remote_support.winreach import WinReachMcpClient
+from remote_support.personal_console import PersonalSupportConsole
+from remote_support.game_installer_api import GameInstallerAssistantApi
 from queue import Empty, Queue
 try:
     from PyQt6.QtCore import (
@@ -6187,7 +6189,7 @@ class AssistanceGrantDialog(QDialog):
         who = request.get("supporter_name", "Your supporter")
         device_label = request.get("device_label") or "This computer"
         requested = request.get("requested_capabilities") if isinstance(request.get("requested_capabilities"), dict) else {}
-        requested_names = [label for key, label in (("screen", "screen sharing"), ("commands", "fixed diagnostics"), ("repair", "PowerShell commands"), ("control", "mouse and keyboard")) if requested.get(key)]
+        requested_names = [label for key, label in (("screen", "screen sharing"), ("commands", "fixed diagnostics"), ("repair", "PowerShell and Game Installer actions"), ("control", "mouse and keyboard")) if requested.get(key)]
         explanation = QLabel(
             f"{who} wants to connect to {device_label} for {game_name}.\n\n"
             f"Requested capabilities: {', '.join(requested_names) if requested_names else 'none listed'}. Choose what to grant on this computer. "
@@ -6198,7 +6200,7 @@ class AssistanceGrantDialog(QDialog):
         root.addWidget(explanation)
         self.screen_grant = QCheckBox("Allow window listing and screenshots")
         self.diagnostic_grant = QCheckBox("Allow fixed read-only diagnostics")
-        self.command_grant = QCheckBox("Allow PowerShell commands (review each exact command first)")
+        self.command_grant = QCheckBox("Allow PowerShell and Game Installer actions (review each command; app actions stay catalog-scoped)")
         self.control_grant = QCheckBox("Allow mouse and keyboard control")
         for checkbox in (self.screen_grant, self.diagnostic_grant, self.command_grant, self.control_grant):
             checkbox.setChecked(False)
@@ -6367,7 +6369,7 @@ class RemoteAssistanceWorker(QThread):
                     self._retry(lambda: self.client.pause_assistance(self.device_token, paused=False), "activating the full session")
                     self._synced_pause = False
                     capability_labels = (("screen", "window and screen access"), ("commands", "fixed diagnostics"),
-                                         ("repair", "PowerShell commands"), ("control", "mouse and keyboard"))
+                                         ("repair", "PowerShell and Game Installer actions"), ("control", "mouse and keyboard"))
                     enabled = [label for key, label in capability_labels if self._grants.get(key)]
                     summary = ", ".join(enabled) if enabled else "no remote capabilities"
                     self.status_changed.emit(
@@ -6428,7 +6430,8 @@ class RemoteAssistanceDialog(QDialog):
         self.resize(760, 720)
         root = QVBoxLayout(self)
         intro = QLabel(
-            "Starting assistance allows an authenticated supporter to view the screen, run PowerShell commands, and control the mouse and keyboard without further prompts. "
+            "The PowerShell commands capability also enables bounded Game Installer catalog, install, update, launch, and status actions. "
+            "Starting assistance allows an authenticated supporter to view the screen, run commands, and control the mouse and keyboard without further prompts. "
             "Commands use this app's current Windows permissions; no UAC bypass or secure-desktop control is available. Pause blocks every remote action immediately; Disconnect revokes access."
         )
         intro.setWordWrap(True); intro.setMaximumWidth(720); intro.setObjectName("SubInfo"); root.addWidget(intro)
@@ -6445,7 +6448,7 @@ class RemoteAssistanceDialog(QDialog):
         root.addWidget(self.device_label)
         self.request_screen = QCheckBox("Window listing and screenshots")
         self.request_diagnostics = QCheckBox("Fixed read-only diagnostics")
-        self.request_commands = QCheckBox("PowerShell commands")
+        self.request_commands = QCheckBox("PowerShell commands and Game Installer actions")
         self.request_control = QCheckBox("Mouse and keyboard control")
         for checkbox in (self.request_screen, self.request_diagnostics, self.request_commands, self.request_control):
             checkbox.setChecked(True)
@@ -6513,7 +6516,7 @@ class RemoteAssistanceDialog(QDialog):
         allowed = dialog.exec() == QDialog.DialogCode.Accepted
         grants = dialog.grants() if allowed else {"screen": False, "commands": False, "repair": False, "control": False}
         if allowed:
-            enabled = [label for key, label in (("screen", "screenshots"), ("commands", "diagnostics"), ("repair", "command review"), ("control", "mouse/keyboard")) if grants.get(key)]
+            enabled = [label for key, label in (("screen", "screenshots"), ("commands", "diagnostics"), ("repair", "PowerShell and Game Installer actions"), ("control", "mouse/keyboard")) if grants.get(key)]
             self.access.setText("Access enabled: " + (", ".join(enabled) if enabled else "no capabilities"))
             self.control_status.setText("Remote session active — Pause blocks all remote actions")
             self.pause_button.setEnabled(True)
@@ -6546,7 +6549,12 @@ class RemoteAssistanceDialog(QDialog):
                 self.command_thread.start()
                 self.stop_command_button.setEnabled(True)
                 return
-            if kind == "windows": result = {"windows": windows_assistance.list_visible_windows()}
+            if kind == "game":
+                host = self.parent()
+                if not isinstance(host, MainWindow):
+                    raise ValueError("The Game Installer action API is not available in this window")
+                result = host._remote_game_assistance(task)
+            elif kind == "windows": result = {"windows": windows_assistance.list_visible_windows()}
             elif kind == "screenshot":
                 data = windows_assistance.capture_screenshot(task.get("window_id", ""))
                 import base64
@@ -6678,7 +6686,7 @@ class RemoteAssistanceDialog(QDialog):
         self._activity_session_active = True
         enabled = [label for key, label in (
             ("screen", "screen capture"), ("commands", "diagnostics"),
-            ("repair", "PowerShell commands"), ("control", "mouse and keyboard control"),
+            ("repair", "PowerShell and Game Installer actions"), ("control", "mouse and keyboard control"),
         ) if grants.get(key)]
         self.access.setText("Access enabled: " + (", ".join(enabled) or "none"))
         self.control_status.setText("Remote session active — Pause blocks all remote actions")
@@ -6696,6 +6704,7 @@ class RemoteAssistanceDialog(QDialog):
         if result.get("error"):
             title = {
                 "command": "PowerShell command failed",
+                "game": "Game Installer action failed",
                 "screenshot": "Screenshot failed",
                 "windows": "Window list failed",
                 "diagnostic": "System diagnostics failed",
@@ -6718,6 +6727,8 @@ class RemoteAssistanceDialog(QDialog):
                 title = "PowerShell command exited with an error"
         elif kind == "input":
             title = "Mouse/keyboard action used"
+        elif kind == "game":
+            title = f"Game Installer {task.get('operation', 'task')} · {result.get('status', 'result returned')}"
         else:
             title = "Remote action completed"
         self._add_activity(title, self._remote_action_details(task, result))
@@ -6736,6 +6747,16 @@ class RemoteAssistanceDialog(QDialog):
                 lines.append("The command reached its time limit.")
             if result.get("cancelled"):
                 lines.append("The command was stopped.")
+        elif kind == "game":
+            lines.append(f"Operation: {task.get('operation', 'unknown')}")
+            if result.get("game_id"):
+                lines.append(f"Catalog ID: {result['game_id']}")
+            if result.get("status"):
+                lines.append(f"Status: {result['status']}")
+            if result.get("games"):
+                lines.append(f"Catalog matches returned: {len(result['games'])}")
+            if result.get("jobs"):
+                lines.append(f"Active download jobs returned: {len(result['jobs'])}")
         elif kind == "diagnostic":
             lines.append(f"Operation: {task.get('operation', 'fixed diagnostic')}")
         elif kind == "windows":
@@ -7238,6 +7259,23 @@ class MainWindow(QMainWindow):
             self.general_remote_assistance_btn.clicked.connect(self._start_general_remote_assistance)
             lay.addWidget(self.general_remote_assistance_btn)
             lay.addSpacing(8)
+
+        console_title = QLabel("Personal remote support console")
+        console_title.setObjectName("SectionTitle")
+        lay.addWidget(console_title)
+        console_hint = QLabel(
+            "Review waiting computers, accept or deny requests, see active access, and send a task to selected computers. "
+            "OpenCode provides task reasoning through its own configured MCP connection."
+        )
+        console_hint.setObjectName("SubInfo")
+        console_hint.setWordWrap(True)
+        lay.addWidget(console_hint)
+        self.personal_support_console_btn = QPushButton("Open Remote Support Console")
+        self.personal_support_console_btn.setObjectName("PrimaryButton")
+        self.personal_support_console_btn.setMaximumWidth(320)
+        self.personal_support_console_btn.clicked.connect(self._open_personal_support_console)
+        lay.addWidget(self.personal_support_console_btn)
+        lay.addSpacing(8)
 
         self.auto_retry_check = QCheckBox("Automatically retry failed downloads")
         self.auto_retry_check.setChecked(bool(load_prefs().get("auto_retry_downloads", True)))
@@ -8110,6 +8148,26 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Windows only", "Remote assistance is available only in the Windows Game Installer.")
             return
         RemoteAssistanceDialog(None, self).exec()
+
+    def _open_personal_support_console(self):
+        PersonalSupportConsole(self).exec()
+
+    def _remote_game_assistance(self, task):
+        """Run a catalog-scoped action through the existing Game Installer UI model."""
+        api = GameInstallerAssistantApi(
+            games=self._current_games,
+            install_root=default_game_directory(),
+            manager=self.download_manager,
+            is_installed=self._is_installed_game,
+            launch=self._launch_owned_game,
+        )
+        try:
+            return api.execute(task.get("operation"),
+                               game_id=task.get("game_id", ""),
+                               query=task.get("query", ""))
+        except Exception as exc:
+            return {"error": str(exc)[:300],
+                    "operation": str(task.get("operation", "unknown"))[:40]}
 
     def _launch_owned_game(self, game):
         root = os.path.abspath(os.path.join(default_game_directory(), game.safe_folder_name))
