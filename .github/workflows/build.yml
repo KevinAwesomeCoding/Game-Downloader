@@ -231,8 +231,12 @@ jobs:
         shell: pwsh
         env:
           RELEASE_TAG: ${{ needs.release_info.outputs.tag }}
+          TEST_PRERELEASE: ${{ inputs.test_prerelease }}
         run: |
           (Get-Content main.py) -replace '^VERSION = ".*"$', "VERSION = `"$env:RELEASE_TAG`"" |
+            Set-Content main.py -Encoding UTF8
+          $allowPrerelease = if ($env:TEST_PRERELEASE -eq 'true') { 'True' } else { 'False' }
+          (Get-Content main.py) -replace '^UPDATE_ALLOW_PRERELEASE = (True|False)$', "UPDATE_ALLOW_PRERELEASE = $allowPrerelease" |
             Set-Content main.py -Encoding UTF8
 
       - name: Build onedir (Highball / Wine)

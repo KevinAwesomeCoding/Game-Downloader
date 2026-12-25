@@ -131,6 +131,25 @@ def compatible_release(release: dict, current_version: str, system: str, machine
     )
 
 
+def select_update_release(releases: list, allow_prerelease: bool = False) -> dict | None:
+    """Select the newest release with a Windows app, keeping test builds opt-in."""
+    if not isinstance(releases, list):
+        return None
+    for release in releases:
+        if not isinstance(release, dict):
+            continue
+        if release.get("prerelease") is True and not allow_prerelease:
+            continue
+        assets = release.get("assets")
+        if not isinstance(assets, list):
+            continue
+        if any(isinstance(asset, dict) and asset.get("name") in (
+            "GameInstaller-windows-x64.exe", "GameInstaller.exe"
+        ) for asset in assets):
+            return release
+    return None
+
+
 def release_change_history(installed_tag: str, update_tag: str, get=requests.get) -> dict | None:
     """Load commits between two release tags from GitHub's compare API."""
     if not installed_tag or not update_tag or installed_tag == update_tag:

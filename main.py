@@ -51,7 +51,8 @@ from download_support import (Downloader as HostedDownloader, Stopped as Downloa
 from host_resolver_client import provider_for, helper_command, resolve_source
 from update_support import (UpdateNoticeState, UpdateRelease, compatible_release,
                             download_verified_file, schedule_background_check,
-                            release_change_history, windows_update_script)
+                            release_change_history, select_update_release,
+                            windows_update_script)
 from search_support import matches_game_search
 from macos.backend.itch_login import sign_in as itch_sign_in
 from macos.backend.mortuary_coop import configure_mortuary_role
@@ -122,6 +123,8 @@ SETTINGS_FILE = "settings.json"
 # Current build version.  Set this to match the semver in the VERSION file
 # before each release so the self-update check knows what is installed.
 VERSION = "v1.0.0"
+# The workflow enables this only in the Windows test-prerelease package.
+UPDATE_ALLOW_PRERELEASE = False
 RELEASES_API = "https://api.github.com/repos/KevinAwesomeCoding/Game-Downloader/releases?per_page=100"
 
 # ---------------------------------------------------------------------------
@@ -1695,12 +1698,7 @@ class UpdateChecker(QObject):
             data = resp.json()
             if not isinstance(data, list):
                 raise ValueError("GitHub returned an invalid releases list")
-            data = next((release for release in data
-                         if isinstance(release, dict)
-                         and any(asset.get("name") in (
-                             "GameInstaller-windows-x64.exe", "GameInstaller.exe")
-                             for asset in (release.get("assets") or [])
-                             if isinstance(asset, dict))), None)
+            data = select_update_release(data, allow_prerelease=UPDATE_ALLOW_PRERELEASE)
             tag = data.get("tag_name", "") if data else ""
             _ulog.info(
                 "[3] Release manifest response  status=%s  tag_name=%r",
