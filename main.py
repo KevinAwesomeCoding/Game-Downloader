@@ -3060,18 +3060,14 @@ class InstallWorker(QObject):
             preview += f"\n  …  and {len(missing) - 8} more"
         return (
             f"Extraction finished, but {len(missing)} file(s) never landed in "
-            f"the install folder.\n\n"
-            f"Microsoft Defender most likely quarantined them the moment they "
-            f"were written — crack/fix DLLs such as winmm.dll and "
-            f"OnlineFix64.dll are routinely flagged as Trojan:Win32/Malgent "
-            f"or similar even though they are harmless.\n\n"
+            f"the extraction folder.\n\n"
+            f"A security program may have quarantined a file, or extraction "
+            f"may have failed for another reason. Check Windows Security → "
+            f"Protection history for the detection name and affected path. "
+            f"Do not assume a detected file is safe; obtain it from a trusted "
+            f"source or submit it to Microsoft for review.\n\n"
             f"Missing:\n{preview}\n\n"
-            f"To fix it, either:\n"
-            f"  •  tick \"Add install folder to Microsoft Defender exclusions\" "
-            f"in the install dialog and run it again, or\n"
-            f"  •  open Windows Security → Protection history, restore the "
-            f"quarantined files, then re-run the install.\n\n"
-            f"Install folder:\n{dest_dir}"
+            f"Extraction folder (may have been cleaned up):\n{dest_dir}"
         )
 
     def _check_extracted(self, expected, dest_dir) -> bool:
@@ -3690,11 +3686,11 @@ class InstallWorker(QObject):
             self.error.emit(
                 f"{len(failed)} file(s) could not be written into the install "
                 f"folder.\n\n"
-                f"Two causes, both fixable:\n"
-                f"  •  Defender quarantined the file — tick the exclusion and "
-                f"reinstall, or restore it from Protection history\n"
-                f"  •  the game is still running and holds the DLL open — close "
-                f"it and retry\n\n"
+                f"A security program may have quarantined a file, or a running "
+                f"program or permissions may be blocking it. Check Windows "
+                f"Security → Protection history and close the game before "
+                f"retrying. Obtain flagged files from a trusted source or "
+                f"submit them to Microsoft for review.\n\n"
                 f"Failed:\n{preview}\n\n"
                 f"Install folder:\n{dest_dir}"
             )
@@ -4786,7 +4782,7 @@ class InstallDialog(QDialog):
                     f"Could not create the install folder:\n{exc}",
                 )
                 return
-            defender_folders = [target, tempfile.gettempdir()]
+            defender_folders = [target]
 
         # Remember the install location; exclusion preference is managed in Settings.
         prefs = load_prefs()
@@ -4923,7 +4919,7 @@ class InstallDialog(QDialog):
     # -- Defender exclusion (pre-install) -------------------------------------
     def _start_pre_defender(self, path: str):
         self.defender_thread = QThread()
-        self.defender_worker = DefenderWorker([path, tempfile.gettempdir()])
+        self.defender_worker = DefenderWorker([path])
         self.defender_worker.moveToThread(self.defender_thread)
         self.defender_thread.started.connect(self.defender_worker.run)
         self.defender_worker.finished.connect(self._on_pre_install_defender_done)
@@ -7325,8 +7321,8 @@ class MainWindow(QMainWindow):
             lay.addWidget(self.defender_settings_check)
             defender_hint = QLabel(
                 "On by default for new installs. The game folder and its contents "
-                "will not be scanned by Microsoft Defender. The temporary folder "
-                "is excluded during installation if needed. Turning this off does "
+                "will not be scanned by Microsoft Defender. The Windows temporary "
+                "folder is not excluded by the installer. Turning this off does "
                 "not remove existing exclusions. Administrator approval may be required."
             )
             defender_hint.setObjectName("SubInfo")

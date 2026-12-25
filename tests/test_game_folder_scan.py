@@ -100,6 +100,9 @@ class GameFolderScanTests(unittest.TestCase):
             self.assertIn("Extraction finished, but 1 file(s) never landed", errors[0])
             self.assertIn("winmm.dll", errors[0])
             self.assertIn("quarantined", errors[0])
+            self.assertIn(str(destination), errors[0])
+            self.assertIn("Protection history", errors[0])
+            self.assertNotIn("even though they are harmless", errors[0])
 
 
 if __name__ == "__main__":
