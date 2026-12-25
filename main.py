@@ -178,7 +178,6 @@ def app_dir() -> str:
 
 # Hide the console window when launching 7-Zip from a windowed app. bruh
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_DETACHED_PROCESS = 0x00000008  # Windows: child survives after parent exits
 _SEVENZIP_PATH = None  # cached result of find_7zip()
 _SEVENZIP_SEARCHED = False
 
@@ -232,7 +231,7 @@ def _parse_version(tag: str) -> tuple:
 
 
 def _launch_update_helper(new_exe: str, current_exe: str) -> None:
-    """Launch a detached PowerShell helper to replace and restart this app."""
+    """Launch a hidden PowerShell helper to replace and restart this app."""
     pid = os.getpid()
     os.makedirs(_prefs_dir(), exist_ok=True)
     status_path = os.path.join(_prefs_dir(), "update-status.txt")
@@ -250,7 +249,10 @@ def _launch_update_helper(new_exe: str, current_exe: str) -> None:
         helper = subprocess.Popen(
             ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
              "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script_path],
-            creationflags=_DETACHED_PROCESS | _NO_WINDOW,
+            # DETACHED_PROCESS prevents Windows PowerShell from executing its
+            # -File script on some hosts. CREATE_NO_WINDOW keeps the helper
+            # invisible while allowing PowerShell to run normally.
+            creationflags=_NO_WINDOW,
             close_fds=True,
             stdout=helper_log,
             stderr=subprocess.STDOUT,

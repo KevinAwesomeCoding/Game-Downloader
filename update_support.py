@@ -238,6 +238,14 @@ function Write-UpdateLog([string]$message) {{
     try {{ Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8 }}
     catch {{ Write-Output "$line (could not append updater log: $($_.Exception.Message))" }}
 }}
+function Get-FileSha256([string]$path) {{
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {{
+        $stream = [System.IO.File]::OpenRead($path)
+        try {{ return ([BitConverter]::ToString($algorithm.ComputeHash($stream))).Replace('-', '') }}
+        finally {{ $stream.Dispose() }}
+    }} finally {{ $algorithm.Dispose() }}
+}}
 try {{
     Write-UpdateLog "Update helper started. pid=$updaterPid target=`"$target`" package=`"$package`""
     $phase = 'wait-for-app-exit'
@@ -260,9 +268,9 @@ try {{
     Start-Sleep -Milliseconds 1200
     if (-not (Test-Path -LiteralPath $package -PathType Leaf)) {{ throw "Downloaded update is missing: $package" }}
     $phase = 'stage-update-on-launcher-drive'
-    $packageHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256 -ErrorAction Stop).Hash
+    $packageHash = Get-FileSha256 $package
     Copy-Item -LiteralPath $package -Destination $stage -Force -ErrorAction Stop
-    $stageHash = (Get-FileHash -LiteralPath $stage -Algorithm SHA256 -ErrorAction Stop).Hash
+    $stageHash = Get-FileSha256 $stage
     if (-not [String]::Equals($packageHash, $stageHash, [StringComparison]::OrdinalIgnoreCase)) {{ throw 'The staged update copy failed SHA-256 verification.' }}
     $phase = 'replace-launcher'
     if (Test-Path -LiteralPath $target -PathType Leaf) {{
@@ -278,7 +286,7 @@ try {{
     }} else {{
         [System.IO.File]::Move($stage, $target)
     }}
-    $installedHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash
+    $installedHash = Get-FileSha256 $target
     if (-not [String]::Equals($packageHash, $installedHash, [StringComparison]::OrdinalIgnoreCase)) {{ throw 'The installed launcher failed SHA-256 verification.' }}
     $phase = 'launch-updated-app'
     Set-Content -LiteralPath $statusFile -Value 'installed' -Encoding UTF8 -ErrorAction Stop

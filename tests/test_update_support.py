@@ -190,6 +190,8 @@ class UpdateFlowTests(unittest.TestCase):
         self.assertIn("[System.IO.File]::Replace($stage, $target, $backup, $true)", script)
         self.assertIn("The staged update copy failed SHA-256 verification.", script)
         self.assertIn("The installed launcher failed SHA-256 verification.", script)
+        self.assertIn("function Get-FileSha256([string]$path)", script)
+        self.assertNotIn("Get-FileHash -LiteralPath", script)
         self.assertIn("could not append updater log", script)
         self.assertIn("Restored the previous launcher after the failed update.", script)
         self.assertLess(

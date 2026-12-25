@@ -11,12 +11,30 @@ if sys.platform != 'win32':
     raise unittest.SkipTest('Windows installer tests')
 
 from main import (Game, InstallWorker, UpdateDialog, game_launch_executable,
-                  ensure_destination_volume, _cache_job_id, cache_set_dir)
+                  ensure_destination_volume, _cache_job_id, cache_set_dir,
+                  _launch_update_helper)
 from update_support import UpdateRelease
 from PyQt6.QtWidgets import QApplication, QLabel
 
 
 class UpdateStageTests(unittest.TestCase):
+    def test_update_helper_uses_no_window_without_detached_process(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            log_path = Path(root) / 'updater.log'
+            fd, script_path = tempfile.mkstemp(suffix='.ps1', dir=root)
+            helper = type('Helper', (), {'pid': 54321})()
+            with patch('main._prefs_dir', return_value=root), \
+                    patch('main._updater_log_path', return_value=str(log_path)), \
+                    patch('main.tempfile.mkstemp', return_value=(fd, script_path)), \
+                    patch('main.subprocess.Popen', return_value=helper) as popen:
+                _launch_update_helper(r'C:\Temp\update.exe', r'D:\Apps\GameInstaller.exe')
+            self.assertEqual(popen.call_args.kwargs['creationflags'],
+                             getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            self.assertNotEqual(popen.call_args.kwargs['creationflags'], 0x00000008)
+            self.assertIn('-File', popen.call_args.args[0])
+            self.assertTrue(Path(script_path).is_file())
+
     def test_external_volume_cache_is_job_scoped_and_staging_is_local(self):
         with tempfile.TemporaryDirectory() as root:
             destination = Path(root) / 'external' / 'Games' / 'fixture'
