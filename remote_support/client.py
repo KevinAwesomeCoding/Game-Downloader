@@ -26,7 +26,25 @@ def connection_message(exc):
     """Describe transport failures without exposing URLs or credentials."""
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     if isinstance(reason, ssl.SSLCertVerificationError):
-        return "TLS certificate verification failed. Check Windows date, time and trusted certificates."
+        # Only include known OpenSSL verification descriptions. The raw exception
+        # can contain peer-controlled text, so never copy it into UI/diagnostics.
+        detail = str(getattr(reason, "verify_message", "") or "").strip().lower()
+        known_details = {
+            "unable to get local issuer certificate": "the issuer certificate is not trusted",
+            "unable to verify the first certificate": "the issuer certificate is not trusted",
+            "self-signed certificate": "the certificate is self-signed",
+            "self-signed certificate in certificate chain": "the certificate chain contains a self-signed certificate",
+            "certificate has expired": "the certificate has expired",
+            "certificate is not yet valid": "the certificate is not yet valid",
+            "hostname mismatch": "the certificate name does not match the server",
+        }
+        parts = ["TLS certificate verification failed"]
+        code = getattr(reason, "verify_code", None)
+        if isinstance(code, int):
+            parts.append(f"verification code {code}")
+        if detail in known_details:
+            parts.append(known_details[detail])
+        return ". ".join(["; ".join(parts), "Check Windows date, time and trusted certificates."])
     if isinstance(reason, ssl.SSLError):
         return "TLS handshake failed. Check your network or HTTPS proxy."
     if isinstance(reason, (TimeoutError, socket.timeout)):
