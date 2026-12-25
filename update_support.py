@@ -132,9 +132,10 @@ def compatible_release(release: dict, current_version: str, system: str, machine
 
 
 def select_update_release(releases: list, allow_prerelease: bool = False) -> dict | None:
-    """Select the newest release with a Windows app, keeping test builds opt-in."""
+    """Select the newest version with a Windows app, keeping test builds opt-in."""
     if not isinstance(releases, list):
         return None
+    candidates = []
     for release in releases:
         if not isinstance(release, dict):
             continue
@@ -146,8 +147,8 @@ def select_update_release(releases: list, allow_prerelease: bool = False) -> dic
         if any(isinstance(asset, dict) and asset.get("name") in (
             "GameInstaller-windows-x64.exe", "GameInstaller.exe"
         ) for asset in assets):
-            return release
-    return None
+            candidates.append(release)
+    return max(candidates, key=lambda item: version_key(str(item.get("tag_name") or "")), default=None)
 
 
 def release_change_history(installed_tag: str, update_tag: str, get=requests.get) -> dict | None:
