@@ -80,18 +80,36 @@ struct Game: Codable, Identifiable, Hashable {
     }
 
     func amongUsNormalGame(_ version: AmongUsVersion) -> Game? {
-        guard id == "among-us", !version.version.isEmpty,
+        guard ["among-us", "among-us-normal"].contains(id), !version.version.isEmpty,
               version.version.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil,
               let encoded = try? JSONEncoder().encode(self),
               var raw = (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any] else { return nil }
         raw["id"] = "among-us--normal--" + version.version
-        raw["name"] = "Among Us (Normal \(version.version))"
+        raw["name"] = "Among Us"
         raw["version"] = version.version
         raw["zipUrl"] = version.url
         raw["macCompatibility"] = ["tier": "Unverified", "confidence": "Low", "reasoning": "This version has not been tested on Mac."]
         for key in ["size", "morePlayers", "zipBackupUrl", "updateZipUrl", "updateZipBackupUrl", "fixZipUrl", "fixBackupUrl"] { raw.removeValue(forKey: key) }
         guard let data = try? JSONSerialization.data(withJSONObject: raw) else { return nil }
         return try? JSONDecoder().decode(Game.self, from: data)
+    }
+
+    func separateAmongUsEntries() -> [Game] {
+        guard id == "among-us", version?.localizedCaseInsensitiveContains("tou") == true,
+              let catalog = AmongUsVersions.bundled(),
+              let latest = catalog.versions.first(where: { $0.version == catalog.lastKnownLatest }),
+              let normal = amongUsNormalGame(latest),
+              let encodedNormal = try? JSONEncoder().encode(normal),
+              var normalRaw = (try? JSONSerialization.jsonObject(with: encodedNormal)) as? [String: Any],
+              let encodedModded = try? JSONEncoder().encode(self),
+              var moddedRaw = (try? JSONSerialization.jsonObject(with: encodedModded)) as? [String: Any] else { return [self] }
+        normalRaw["id"] = "among-us-normal"
+        moddedRaw["name"] = "Modded Among Us"
+        guard let normalData = try? JSONSerialization.data(withJSONObject: normalRaw),
+              let moddedData = try? JSONSerialization.data(withJSONObject: moddedRaw),
+              let normalGame = try? JSONDecoder().decode(Game.self, from: normalData),
+              let moddedGame = try? JSONDecoder().decode(Game.self, from: moddedData) else { return [self] }
+        return [normalGame, moddedGame]
     }
 
     var downloadSizeInBytes: Int64? {
@@ -148,7 +166,11 @@ struct Game: Codable, Identifiable, Hashable {
             throw CatalogError.missingResource
         }
         let data = try Data(contentsOf: url)
-        return try JSONDecoder().decode([Game].self, from: data)
+        let games = try JSONDecoder().decode([Game].self, from: data)
+        guard !games.contains(where: { $0.id == "among-us-normal" }) else { return games }
+        return games.flatMap {
+            $0.id == "among-us" ? $0.separateAmongUsEntries() : [$0]
+        }
     }
 
     enum CatalogError: LocalizedError {

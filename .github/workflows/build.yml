@@ -9,6 +9,7 @@ on:
     paths:
       - 'main.py'
       - 'among_us_versions.py'
+      - 'among_us_layout.py'
       - 'among_us_versions.json'
       - 'support_diagnostics.py'
       - 'remote_support/**'
@@ -38,6 +39,7 @@ on:
     paths:
       - 'main.py'
       - 'among_us_versions.py'
+      - 'among_us_layout.py'
       - 'among_us_versions.json'
       - 'support_diagnostics.py'
       - 'remote_support/**'

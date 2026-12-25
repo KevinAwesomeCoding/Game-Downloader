@@ -58,6 +58,8 @@ from macos.backend.itch_login import sign_in as itch_sign_in
 from macos.backend.mortuary_coop import configure_mortuary_role
 from desktop_profile import desktop_profile
 from among_us_versions import load_versions, refresh_versions
+from among_us_layout import (migrate_modded_folder, migrate_legacy_normal_folder,
+                             known_normal_version, is_known_modded, NORMAL_MARKER)
 from support_diagnostics import build_report as build_support_report, format_report as format_support_report
 from gdk_support import find_gdk_helper, run_gdk_helper, registered_gdk_app
 from remote_support.client import RelayClient, RelayConnectionError, RelayHTTPError
@@ -1143,32 +1145,107 @@ class Game:
         invalid = '<>:"/\\|?*'
         # Windows strips trailing dots and spaces when creating directories;
         # retaining them breaks later child-file lookups in the same folder.
-        cleaned = "".join(c for c in self.name if c not in invalid).strip().rstrip(" .")
+        folder_name = self._raw.get("_installFolderName", self.name)
+        if not isinstance(folder_name, str):
+            folder_name = self.name
+        cleaned = "".join(c for c in folder_name if c not in invalid).strip().rstrip(" .")
         return cleaned or (self.id or "Game")
 
 
 def among_us_normal_game(game, version):
     raw = dict(game._raw)
     tag = version["version"]
-    raw.update(id=f"among-us--normal--{tag}", name=f"Among Us (Normal {tag})",
+    raw.update(id=f"among-us--normal--{tag}", name="Among Us",
                version=tag, zipUrl=version.get("url", ""), zipBackupUrl="", fixZipUrl="", fixBackupUrl="",
                updateZipUrl="", updateZipBackupUrl="", size="")
     return Game(raw)
 
 
+def separate_among_us_games(games):
+    result = []
+    if any(game.id == "among-us-normal" for game in games):
+        return games
+    for game in games:
+        if game.id != "among-us" or "tou" not in game.version.casefold():
+            result.append(game)
+            continue
+        try:
+            data = load_versions(os.path.join(getattr(sys, "_MEIPASS", app_dir()), "among_us_versions.json"))
+            version = next(v for v in data["versions"] if v["version"] == data["last_known_latest"])
+            normal = among_us_normal_game(game, version)
+            normal._raw["id"] = "among-us-normal"
+            result.append(Game(normal._raw))
+        except (OSError, ValueError, KeyError, StopIteration):
+            _log.exception("Could not load the Among Us version list")
+        modded = dict(game._raw)
+        modded["name"] = "Modded Among Us"
+        result.append(Game(modded))
+    return result
+
+
 def installed_among_us_variants(base, game):
-    if game.id != "among-us":
+    if game.id != "among-us-normal":
         return []
     try:
         names = os.listdir(base)
     except OSError:
         return []
     result = []
+    current = known_normal_version(os.path.join(base, "Among Us"))
+    if current:
+        result.append(among_us_normal_game(game, {"version": current}))
     for name in names:
         match = re.fullmatch(r"Among Us \(Normal ([A-Za-z0-9._-]+)\)", name)
         if match:
-            result.append(among_us_normal_game(game, {"version": match.group(1)}))
+            variant = among_us_normal_game(game, {"version": match.group(1)})
+            variant._raw["_installFolderName"] = name
+            result.append(variant)
     return result
+
+
+def old_modded_among_us(base, game):
+    if game.id != "among-us" or os.path.lexists(os.path.join(base, "Modded Among Us")):
+        return []
+    if not is_known_modded(os.path.join(base, "Among Us")):
+        return []
+    raw = dict(game._raw)
+    raw["_installFolderName"] = "Among Us"
+    return [Game(raw)]
+
+
+def has_pending_among_us_download(base):
+    directory = os.path.join(_prefs_dir(), "download-jobs")
+    try:
+        entries = os.listdir(directory)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for name in entries:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(directory, name), encoding="utf-8") as stream:
+                record = json.load(stream)
+            game_id = record.get("id", "")
+            if (game_id == "among-us" or game_id.startswith("among-us--normal--")) and os.path.dirname(os.path.normcase(os.path.abspath(record.get("target", "")))) == os.path.normcase(os.path.abspath(base)):
+                return True
+        except (OSError, ValueError, AttributeError, TypeError):
+            return True
+    return False
+
+
+def among_us_is_running():
+    try:
+        result = subprocess.run(["tasklist.exe", "/FO", "CSV", "/NH"],
+                                capture_output=True, text=True, timeout=5,
+                                creationflags=_NO_WINDOW, errors="replace")
+        if result.returncode:
+            return True
+        return any(re.match(r'^"?among\s*us\.exe"?,', line, re.IGNORECASE)
+                   for line in result.stdout.splitlines())
+    except (OSError, subprocess.SubprocessError):
+        return True
 
 
 def game_launch_executable(root, game):
@@ -3869,7 +3946,8 @@ class GameCard(QFrame):
     THUMB_H = 130
 
     def __init__(self, game: Game, on_click, *, installed=False, on_choose=None,
-                 on_favorite=None, is_favorite=False, on_support=None, on_remote_support=None, on_remote_assist=None):
+                 on_favorite=None, is_favorite=False, on_support=None, on_remote_support=None, on_remote_assist=None,
+                 on_check_update=None):
         super().__init__()
         self.game = game
         self._on_click = on_click
@@ -3877,6 +3955,7 @@ class GameCard(QFrame):
         self._on_support = on_support
         self._on_remote_support = on_remote_support
         self._on_remote_assist = on_remote_assist
+        self._on_check_update = on_check_update
         self._installed = installed
         self._accent = QColor(game.card_color or '#2dd4bf')
         self._card_hovered = False
@@ -3976,6 +4055,10 @@ class GameCard(QFrame):
             badge.setObjectName("BadgeSoon")
         badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         body.addWidget(badge)
+        if installed and on_check_update and game.id.startswith("among-us--normal--"):
+            check = QPushButton("Check Among Us version")
+            check.clicked.connect(lambda: on_check_update(game))
+            body.addWidget(check)
 
         root.addLayout(body)
 
@@ -4128,12 +4211,15 @@ class GameCard(QFrame):
         if self._installed and self._on_choose:
             menu = QMenu(self)
             choose = menu.addAction("Choose game executable…")
+            update = menu.addAction("Check Among Us version…") if self._on_check_update and self.game.id.startswith("among-us--normal--") else None
             support = menu.addAction("Prepare support report…") if self._on_support else None
             remote = menu.addAction("Start remote diagnostics session…") if self._on_remote_support else None
             assist = menu.addAction("Start Windows remote assistance…") if self._on_remote_assist else None
             selected = menu.exec(event.globalPos())
             if selected == choose:
                 self._on_choose(self.game)
+            elif update is not None and selected == update:
+                self._on_check_update(self.game)
             elif support is not None and selected == support:
                 self._on_support(self.game)
             elif remote is not None and selected == remote:
@@ -4280,7 +4366,7 @@ class InstallDialog(QDialog):
         root.insertWidget(0, self._detail_placeholder)
         QTimer.singleShot(0, self._load_detail_art)
 
-        if game.id == "among-us":
+        if game.id in ("among-us", "among-us-normal"):
             login_button = QPushButton("Set up itch.io login")
             login_button.clicked.connect(self._start_itch_login)
             root.addWidget(login_button)
@@ -4302,15 +4388,11 @@ class InstallDialog(QDialog):
             self.edition_note.setWordWrap(True)
             root.addWidget(self.edition_note)
 
-        self._among_us = game.id == "among-us" and not patch_target
+        self._among_us = game.id == "among-us-normal" and not patch_target
         if self._among_us:
             self._au_data = load_versions(os.path.join(getattr(sys, "_MEIPASS", app_dir()), "among_us_versions.json"))
             self._au_selection_changed = False
-            root.addWidget(self._label("Among Us edition", "SectionLabel"))
-            self.au_edition = QComboBox()
-            self.au_edition.addItem("Normal", "normal")
-            self.au_edition.addItem("Modded — TOU-Mira", "modded")
-            root.addWidget(self.au_edition)
+            root.addWidget(self._label("Among Us version", "SectionLabel"))
             self.au_versions = QComboBox()
             root.addWidget(self.au_versions)
             self.au_note = QLabel("Checking available versions…")
@@ -4440,7 +4522,6 @@ class InstallDialog(QDialog):
             self.edition_combo.currentIndexChanged.connect(self._change_edition)
             self._change_edition()
         if self._among_us:
-            self.au_edition.currentIndexChanged.connect(self._change_au_edition)
             self.au_versions.currentIndexChanged.connect(self._au_version_selected)
             self._change_au_edition()
             task = AmongUsVersionTask(self._au_data)
@@ -4479,16 +4560,13 @@ class InstallDialog(QDialog):
         self._change_au_edition()
 
     def _change_au_edition(self):
-        normal = self.au_edition.currentData() == "normal"
-        self.au_versions.setVisible(normal)
-        self.au_note.setVisible(normal)
-        version = self.au_versions.currentData() if normal else None
-        if normal and version:
+        version = self.au_versions.currentData()
+        if version:
             self.game = among_us_normal_game(self._catalog_game, version)
         else:
             self.game = self._catalog_game
         self.fix_only_btn.setVisible(self.game.has_fix)
-        self.install_btn.setEnabled(bool(version) if normal else self.game.is_available)
+        self.install_btn.setEnabled(bool(version))
         if self._edition_meta is not None:
             self._edition_meta.setText(f"Version {self.game.version}" if self.game.version else "")
         self._update_hint()
@@ -4677,13 +4755,13 @@ class InstallDialog(QDialog):
 
         target = self._target_path()
 
-        if (self._catalog_game.more_players or self._among_us) and self._manager is not None:
+        if (self._catalog_game.more_players or self._among_us or self._catalog_game.id == "among-us") and self._manager is not None:
             target_key = os.path.normcase(os.path.abspath(target))
             for card in self._manager.cards:
                 if card.state in ("queued", "running") and os.path.normcase(os.path.abspath(card.target)) == target_key:
                     QMessageBox.warning(self, "Already queued", "An installation is already using this folder.")
                     return
-        if (self._catalog_game.more_players or self._among_us) and os.path.exists(target):
+        if (self._catalog_game.more_players or self._among_us or self._catalog_game.id == "among-us") and os.path.exists(target):
             try:
                 occupied = not os.path.isdir(target) or bool(os.listdir(target))
             except OSError as exc:
@@ -5211,6 +5289,12 @@ class DownloadCard(QFrame):
     def _on_success(self, path):
         self._installed_path = path
         self._set_bar(self.overall_bar, 100)
+        if self.game.id.startswith("among-us--normal--"):
+            try:
+                with open(os.path.join(path, NORMAL_MARKER), "x", encoding="utf-8") as marker:
+                    json.dump({"edition": "normal", "version": self.game.version}, marker)
+            except OSError:
+                _log.exception("Could not record the installed Among Us version")
         if not self.fix_only:
             self._set_bar(self.dl_bar, 100)
             self._set_bar(self.ex_bar, 100)
@@ -7621,8 +7705,35 @@ class MainWindow(QMainWindow):
     @pyqtSlot(list, str)
     def _on_manifest_loaded(self, games, source):
         self._teardown_manifest_thread()
-        self._current_games = games
-        self.download_manager.restore_interrupted(games)
+        if (any(game.id == "among-us" and "tou" in game.version.casefold() for game in games) and
+                not any(card.state in ("queued", "running") for card in self.download_manager.cards)):
+            base = default_game_directory()
+            if base and not among_us_is_running() and not has_pending_among_us_download(base) and not os.path.lexists(os.path.join(_desktop_dir(), "Among Us.lnk")):
+                result = migrate_modded_folder(base)
+                if result == "moved":
+                    prefs = load_prefs()
+                    choices = prefs.get("owned_game_executables", {})
+                    if isinstance(choices, dict) and "Among Us" in choices:
+                        value = choices.pop("Among Us")
+                        if os.path.isabs(value):
+                            old_root = os.path.abspath(os.path.join(base, "Among Us"))
+                            try:
+                                if os.path.commonpath([old_root, os.path.abspath(value)]) == old_root:
+                                    value = os.path.join(base, "Modded Among Us", os.path.relpath(value, old_root))
+                            except ValueError:
+                                pass
+                        choices["Modded Among Us"] = value
+                        save_prefs(prefs)
+                try:
+                    legacy_links = any(name.startswith("Among Us (Normal ") and name.lower().endswith(".lnk") for name in os.listdir(_desktop_dir()))
+                except OSError:
+                    legacy_links = True
+                choices = load_prefs().get("owned_game_executables", {})
+                legacy_choices = isinstance(choices, dict) and any(str(name).startswith("Among Us (Normal ") for name in choices)
+                if not legacy_links and not legacy_choices:
+                    migrate_legacy_normal_folder(base)
+        self._current_games = separate_among_us_games(games)
+        self.download_manager.restore_interrupted(self._current_games)
         self._search_bar.clear()
         self._on_search_changed(self._search_bar.text())
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -7719,8 +7830,9 @@ class MainWindow(QMainWindow):
         if mode == "Installed games":
             base = default_game_directory()
             editions = [edition for game in filtered for edition in
-                        (([game, game.more_players_game()] if game.more_players else [game]) +
-                         installed_among_us_variants(base, game))]
+                        (([] if game.id == "among-us-normal" else
+                          ([game, game.more_players_game()] if game.more_players else [game])) +
+                         installed_among_us_variants(base, game) + old_modded_among_us(base, game))]
             filtered = [g for g in editions if self._is_installed_game(base, g)]
         elif mode == "Favorites":
             filtered = [g for g in filtered if g.id in self._favorite_game_ids]
@@ -7817,7 +7929,7 @@ class MainWindow(QMainWindow):
             return
         games = [edition for g in self._current_games for edition in
                  (([g, g.more_players_game()] if g.more_players else [g]) +
-                  installed_among_us_variants(source, g))]
+                  installed_among_us_variants(source, g) + old_modded_among_us(source, g))]
         names = list(dict.fromkeys(g.safe_folder_name for g in games if self._is_installed_game(source, g)))
         if not names:
             QMessageBox.information(self, "No games found", "No installed catalog games were found in the current folder.")
@@ -7930,6 +8042,7 @@ class MainWindow(QMainWindow):
                 self.cards_layout.addWidget(GameCard(
                     game, self._launch_owned_game, installed=True,
                     on_choose=self._choose_owned_executable,
+                    on_check_update=self._check_among_us_update,
                     on_support=self._prepare_support_report,
                     on_remote_support=self._start_remote_diagnostics,
                     on_remote_assist=self._start_remote_assistance if sys.platform == "win32" else None,
@@ -7961,6 +8074,28 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Could not save", "The executable choice could not be saved.")
             return None
         return path
+
+    def _check_among_us_update(self, game):
+        if getattr(self, "_among_us_check_task", None) is not None:
+            return
+        try:
+            data = load_versions(os.path.join(getattr(sys, "_MEIPASS", app_dir()), "among_us_versions.json"))
+        except (OSError, ValueError, KeyError) as exc:
+            QMessageBox.warning(self, "Among Us version check", str(exc))
+            return
+        task = AmongUsVersionTask(data)
+        self._among_us_check_task = task
+        def finished(versions, latest, verified, partial):
+            self._among_us_check_task = None
+            if not verified or not any(item["version"] == latest for item in versions):
+                message = "Could not confirm the latest version. Try again when the release list is available."
+            elif game.version == latest:
+                message = f"Installed: {game.version}. This matches the latest version."
+            else:
+                message = f"Installed: {game.version}. Latest: {latest}. An in-place update is not available yet; your existing installation was kept."
+            QMessageBox.information(self, "Among Us version check", message)
+        task.signals.done.connect(finished)
+        QThreadPool.globalInstance().start(task)
 
     def _prepare_support_report(self, game):
         SupportReportDialog(game, self).exec()

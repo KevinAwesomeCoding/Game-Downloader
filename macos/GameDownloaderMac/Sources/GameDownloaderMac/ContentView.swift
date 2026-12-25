@@ -245,28 +245,60 @@ final class AppModel: ObservableObject {
             return (folder.lastPathComponent.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current), folder)
         }, uniquingKeysWith: { first, _ in first })
 
-        let editions = games.flatMap { game in
-            var variants = [game] + (game.morePlayersGame().map { [$0] } ?? [])
-            if game.id == "among-us" {
+        var installations: [OwnedGameInstallation] = []
+        for game in games {
+            if game.id == "among-us-normal" {
                 for folder in folders {
                     let name = folder.lastPathComponent
-                    guard name.hasPrefix("Among Us (Normal "), name.hasSuffix(")") else { continue }
-                    let tag = String(name.dropFirst("Among Us (Normal ".count).dropLast())
-                    if let variant = game.amongUsNormalGame(AmongUsVersion(version: tag, url: "", size: nil)) {
-                        variants.append(variant)
-                    }
+                    let legacy = name.hasPrefix("Among Us (Normal ") && name.hasSuffix(")")
+                    let receiptURL = folder.appending(path: ".game-installer-receipt.json")
+                    let receipt = (try? Data(contentsOf: receiptURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    let recordedID = receipt?["gameID"] as? String ?? ""
+                    let tag = legacy ? String(name.dropFirst("Among Us (Normal ".count).dropLast()) :
+                        (name == "Among Us" && recordedID.hasPrefix("among-us--normal--") ? String(recordedID.dropFirst("among-us--normal--".count)) : "")
+                    guard !tag.isEmpty, let variant = game.amongUsNormalGame(AmongUsVersion(version: tag, url: "", size: nil)),
+                          folderByName[name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)] != nil else { continue }
+                    let job = jobs.first { $0.game.id == variant.id && $0.installPath == folder.path }
+                    installations.append(OwnedGameInstallation(game: variant, folderURL: folder, job: job))
                 }
+                continue
             }
-            return variants
-        }
-        ownedInstallations = editions.compactMap { game in
+            let variants = [game] + (game.morePlayersGame().map { [$0] } ?? [])
+            for game in variants {
             let folderName = Self.gameFolderName(game.name)
                 .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-            guard let folder = folderByName[folderName] else { return nil }
+            var folder = folderByName[folderName]
+            if folder == nil && game.id == "among-us",
+               let old = folderByName["among us"],
+               (jobs.contains(where: { $0.game.id == "among-us" && $0.installPath == old.path }) ||
+                ((try? Data(contentsOf: old.appending(path: ".game-installer-receipt.json"))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["gameID"] as? String == "among-us" ||
+                Self.hasTownOfUsPlugin(old)) {
+                // Registered Highball pins contain absolute paths. Preserve the
+                // existing folder until the pin can be moved safely.
+                folder = old
+                gameFolderAccessMessage = "Your existing modded Among Us is still in its original folder because its saved install or Highball entry uses that path. It was not moved."
+            }
+            guard let folder else { continue }
             let path = folder.standardizedFileURL.path
             let job = jobs.first { $0.game.id == game.id && $0.installPath.map { URL(fileURLWithPath: $0).standardizedFileURL.path == path } == true }
-            return OwnedGameInstallation(game: game, folderURL: folder, job: job)
+            installations.append(OwnedGameInstallation(game: game, folderURL: folder, job: job))
+            }
         }
+        ownedInstallations = installations
+    }
+
+    private static func hasTownOfUsPlugin(_ folder: URL) -> Bool {
+        let bepinex = folder.appending(path: "BepInEx", directoryHint: .isDirectory)
+        let plugins = bepinex.appending(path: "plugins", directoryHint: .isDirectory)
+        guard (try? bepinex.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+              (try? plugins.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+              let iterator = FileManager.default.enumerator(at: plugins, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { return false }
+        for case let entry as URL in iterator {
+            if iterator.level >= 3 { iterator.skipDescendants() }
+            let normalized = entry.lastPathComponent.lowercased().filter { $0.isLetter || $0.isNumber }
+            if normalized.contains("townofus") || normalized.contains("toumira") { return true }
+        }
+        return false
     }
 
     private static func gameFolderName(_ name: String) -> String {
@@ -487,7 +519,8 @@ final class AppModel: ObservableObject {
         let decoded = try JSONDecoder().decode([Game].self, from: data)
         guard !decoded.isEmpty else { throw CatalogRefreshError.empty }
         guard Set(decoded.map(\.id)).count == decoded.count else { throw CatalogRefreshError.duplicateIDs }
-        return decoded
+        guard !decoded.contains(where: { $0.id == "among-us-normal" }) else { return decoded }
+        return decoded.flatMap { $0.id == "among-us" ? $0.separateAmongUsEntries() : [$0] }
     }
 
     private enum CatalogRefreshError: LocalizedError {
@@ -1597,6 +1630,8 @@ private struct OwnedGameCard: View {
     @State private var artworkHovered = false
     @State private var cardHovered = false
     @State private var accent = CardAccent.fallback
+    @State private var checkingAmongUsVersion = false
+    @State private var amongUsVersionMessage: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1661,6 +1696,30 @@ private struct OwnedGameCard: View {
                 Label("Show in Finder", systemImage: "folder")
             }
             .buttonStyle(.bordered).controlSize(.small)
+            if installation.game.id.hasPrefix("among-us--normal--") {
+                Button(checkingAmongUsVersion ? "Checking…" : "Check Among Us version") {
+                    checkingAmongUsVersion = true
+                    Task {
+                        defer { checkingAmongUsVersion = false }
+                        guard let catalog = AmongUsVersions.bundled() else {
+                            amongUsVersionMessage = "Version information is unavailable."
+                            return
+                        }
+                        let result = await catalog.refresh()
+                        guard result.verified, result.versions.contains(where: { $0.version == result.latest }) else {
+                            amongUsVersionMessage = "Could not confirm the latest version."
+                            return
+                        }
+                        let installed = installation.game.version ?? "unknown"
+                        amongUsVersionMessage = installed == result.latest ?
+                            "Installed: \(installed). This matches the latest version." :
+                            "Installed: \(installed). Latest: \(result.latest). In-place updates are not available yet."
+                    }
+                }.disabled(checkingAmongUsVersion)
+                if let message = amongUsVersionMessage {
+                    Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .zIndex(cardHovered ? 1 : 0)
         .task(id: installation.game.id) { accent = await CardAccent.color(for: installation.game) }
@@ -1832,7 +1891,6 @@ private struct GameDetailsSheet: View {
     @State private var accent = CardAccent.fallback
     @State private var heroAppeared = false
     @State private var heroImage: NSImage?
-    @State private var auModded = false
     @State private var auVersions: [AmongUsVersion] = []
     @State private var auSelectedURL = ""
     @State private var auLatest = ""
@@ -1840,8 +1898,7 @@ private struct GameDetailsSheet: View {
     @State private var auStatus = "Checking available versions…"
 
     private var selectedEdition: Game? {
-        if game.id == "among-us" {
-            if auModded { return game }
+        if game.id == "among-us-normal" {
             guard let version = auVersions.first(where: { $0.url == auSelectedURL }) else { return nil }
             return game.amongUsNormalGame(version)
         }
@@ -1909,12 +1966,7 @@ private struct GameDetailsSheet: View {
             .shadow(color: accent.opacity(0.22), radius: 22, y: 8)
             Text(game.description ?? "No description provided.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if game.id == "among-us" {
-                Picker("Among Us edition", selection: $auModded) {
-                    Text("Normal").tag(false)
-                    Text("Modded — TOU-Mira").tag(true)
-                }.pickerStyle(.segmented)
-                if !auModded {
+            if game.id == "among-us-normal" {
                     Picker("Version", selection: $auSelectedURL) {
                         ForEach(auVersions) { version in
                             Text(version.version == auLatest ? "\(auVerified ? "Latest" : "Last known latest"): \(version.version)" : version.version)
@@ -1922,9 +1974,8 @@ private struct GameDetailsSheet: View {
                         }
                     }
                     Text(auStatus).font(.footnote).foregroundStyle(.secondary)
-                    Text("Each version installs separately. These Windows builds require Highball; Mac compatibility is unverified.")
+                    Text("Normal Among Us installs in its own folder. These Windows builds require Highball; Mac compatibility is unverified.")
                         .font(.footnote).foregroundStyle(.secondary)
-                }
             }
             if let edition = game.morePlayers, edition.zipUrl.firstURL != nil {
                 Picker("Edition", selection: $useMorePlayers) {
@@ -1963,7 +2014,7 @@ private struct GameDetailsSheet: View {
             HStack {
                 Button("Choose folder…", action: model.chooseInstallFolder)
                 Spacer()
-                if game.id == "among-us" && auModded {
+                if game.id == "among-us" {
                     Text("After adding the game, install bundled BetterCrewLink from Downloads.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -1980,8 +2031,8 @@ private struct GameDetailsSheet: View {
                minHeight: 580, idealHeight: 720, maxHeight: 900)
         .background(Color(red: 0.055, green: 0.071, blue: 0.11))
         .task(id: game.id) {
-            guard game.id == "among-us", let catalog = AmongUsVersions.bundled() else {
-                if game.id == "among-us" { auStatus = "The version list is unavailable." }
+            guard game.id == "among-us-normal", let catalog = AmongUsVersions.bundled() else {
+                if game.id == "among-us-normal" { auStatus = "The version list is unavailable." }
                 return
             }
             auVersions = catalog.versions
