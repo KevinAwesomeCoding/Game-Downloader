@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import http.client
+import os
 import socket
 import ssl
 import urllib.error
@@ -22,7 +23,69 @@ class RelayConnectionError(RuntimeError):
     """A transient transport failure; callers may retry the same operation."""
 
 
-def connection_message(exc):
+def windows_tls_check(host, timeout=3):
+    """Check the relay with Windows' verified WinHTTP/Schannel path."""
+    if os.name != "nt" or not host:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    winhttp = ctypes.WinDLL("winhttp", use_last_error=True)
+    handle = wintypes.HANDLE
+    winhttp.WinHttpOpen.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPCWSTR,
+                                    wintypes.LPCWSTR, wintypes.DWORD]
+    winhttp.WinHttpOpen.restype = handle
+    winhttp.WinHttpConnect.argtypes = [handle, wintypes.LPCWSTR, wintypes.WORD, wintypes.DWORD]
+    winhttp.WinHttpConnect.restype = handle
+    winhttp.WinHttpOpenRequest.argtypes = [handle, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                           wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                           ctypes.POINTER(wintypes.LPCWSTR), wintypes.DWORD]
+    winhttp.WinHttpOpenRequest.restype = handle
+    winhttp.WinHttpSetTimeouts.argtypes = [handle, ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_int, ctypes.c_int]
+    winhttp.WinHttpSendRequest.argtypes = [handle, wintypes.LPCWSTR, wintypes.DWORD,
+                                           wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                           ctypes.c_size_t]
+    winhttp.WinHttpReceiveResponse.argtypes = [handle, wintypes.LPVOID]
+    winhttp.WinHttpQueryHeaders.argtypes = [handle, wintypes.DWORD, wintypes.LPCWSTR,
+                                            wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD),
+                                            wintypes.LPVOID]
+    winhttp.WinHttpCloseHandle.argtypes = [handle]
+
+    session = connection = request = None
+    try:
+        # AUTOMATIC_PROXY follows the Windows user's normal proxy configuration.
+        session = winhttp.WinHttpOpen("GameInstaller TLS diagnostic", 4, None, None, 0)
+        if not session:
+            return f"failed:{ctypes.get_last_error()}"
+        winhttp.WinHttpSetTimeouts(session, timeout * 1000, timeout * 1000,
+                                   timeout * 1000, timeout * 1000)
+        connection = winhttp.WinHttpConnect(session, host, 443, 0)
+        if not connection:
+            return f"failed:{ctypes.get_last_error()}"
+        request = winhttp.WinHttpOpenRequest(connection, "GET", "/", None, None, None,
+                                             0x00800000)  # WINHTTP_FLAG_SECURE
+        if not request:
+            return f"failed:{ctypes.get_last_error()}"
+        if not winhttp.WinHttpSendRequest(request, None, 0, None, 0, 0, 0):
+            return f"failed:{ctypes.get_last_error()}"
+        if not winhttp.WinHttpReceiveResponse(request, None):
+            return f"failed:{ctypes.get_last_error()}"
+        status = wintypes.DWORD()
+        status_size = wintypes.DWORD(ctypes.sizeof(status))
+        if not winhttp.WinHttpQueryHeaders(request, 19 | 0x20000000, None,
+                                           ctypes.byref(status), ctypes.byref(status_size), None):
+            return f"failed:{ctypes.get_last_error()}"
+        return f"verified:{status.value}"
+    except Exception:
+        return "unavailable"
+    finally:
+        for item in (request, connection, session):
+            if item:
+                winhttp.WinHttpCloseHandle(item)
+
+
+def connection_message(exc, *, windows_check=None):
     """Describe transport failures without exposing URLs or credentials."""
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     if isinstance(reason, ssl.SSLCertVerificationError):
@@ -44,7 +107,12 @@ def connection_message(exc):
             parts.append(f"verification code {code}")
         if detail in known_details:
             parts.append(known_details[detail])
-        return ". ".join(["; ".join(parts), "Check Windows date, time and trusted certificates."])
+        message = ". ".join(["; ".join(parts), "Check Windows date, time and trusted certificates."])
+        if windows_check and windows_check.startswith("verified:"):
+            message += f" Windows TLS check passed (HTTP {windows_check.partition(':')[2]}), so the Python and Windows certificate paths differ."
+        elif windows_check and windows_check.startswith("failed:"):
+            message += f" Windows TLS check also failed (WinHTTP error {windows_check.partition(':')[2]})."
+        return message
     if isinstance(reason, ssl.SSLError):
         return "TLS handshake failed. Check your network or HTTPS proxy."
     if isinstance(reason, (TimeoutError, socket.timeout)):
@@ -96,7 +164,11 @@ class RelayClient:
                 message = "Relay request failed"
             raise RelayHTTPError(exc.code, message) from exc
         except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, ConnectionError) as exc:
-            raise RelayConnectionError(connection_message(exc)) from exc
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            windows_check = None
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                windows_check = windows_tls_check(urlsplit(self.base_url).hostname)
+            raise RelayConnectionError(connection_message(exc, windows_check=windows_check)) from exc
 
     def start_pairing(self, game, session_mode="diagnostics", platform="Windows", waiting_room=False,
                       device_label=None, person_name=None, requested_capabilities=None):

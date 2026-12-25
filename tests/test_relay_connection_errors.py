@@ -37,3 +37,12 @@ class RelayConnectionMessageTests(unittest.TestCase):
         self.assertNotIn("password", message)
         self.assertNotIn("example.test", message)
         self.assertIn("verification code 1", message)
+
+    def test_certificate_error_reports_successful_windows_tls_check(self):
+        reason = ssl.SSLCertVerificationError("certificate has expired")
+        reason.verify_code = 10
+        reason.verify_message = "certificate has expired"
+        message = connection_message(urllib.error.URLError(reason), windows_check="verified:405")
+        self.assertIn("verification code 10", message)
+        self.assertIn("Windows TLS check passed (HTTP 405)", message)
+        self.assertIn("Python and Windows certificate paths differ", message)
