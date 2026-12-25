@@ -338,12 +338,17 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Check shared downloads and Mac backend
-        run: |
-          python3 -m pip install 'requests>=2.28'
-          python3 -m unittest discover -s tests -v
-          python3 -m unittest discover -s macos/backend/tests -v
-          node --test remote_support/cloudflare/test/worker.test.mjs
+      - name: Install Mac backend test dependency
+        run: python3 -m pip install 'requests>=2.28'
+
+      - name: Run shared Python tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run Mac backend tests
+        run: python3 -m unittest discover -s macos/backend/tests -v
+
+      - name: Run hosted relay worker tests
+        run: node --test remote_support/cloudflare/test/worker.test.mjs
 
       - name: Build the pinned Highball helper and include its source
         run: bash macos/package_highball_helper.sh
